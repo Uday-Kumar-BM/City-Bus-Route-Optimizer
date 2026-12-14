@@ -343,7 +343,7 @@ If the browser does not open automatically, navigate to that address manually.
 
 ```bash
 python check_tests.py
-python validate.py --negative-control
+python validate
 python -m pytest test_backend.py -q
 ```
 
@@ -358,7 +358,7 @@ The existing experiment CSVs are included in the repository, so regenerating the
 ## Technical Notes
 
 - **Shared search implementation:** `search(h_weight=1)` runs A*; `search(h_weight=0)` runs Dijkstra.
-- **State-expanded graph:** Route-aware states represent the effect of arrival route on subsequent boarding and transfer costs.
+- *.py --negative-control*State-expanded graph:** Route-aware states represent the effect of arrival route on subsequent boarding and transfer costs.
 - **Heuristic validation:** Straight-line distance divided by the configured maximum speed is checked for admissibility and consistency.
 - **Independent checks:** Hand-derived test cases and reference solvers provide checks beyond comparing the two main algorithms.
 - **Shortest-distance baseline:** Demonstrates why minimizing distance alone may not minimize the generalized journey cost.
