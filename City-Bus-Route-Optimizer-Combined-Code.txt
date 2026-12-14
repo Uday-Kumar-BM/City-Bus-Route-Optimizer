@@ -1,0 +1,3058 @@
+# CITY BUS ROUTE OPTIMIZER — CONSOLIDATED SOURCE CODE
+#
+# This file collects the original Python source files into one readable reference.
+# Each section is preserved from its original file and labeled with its filename.
+# IMPORTANT: This is a source-code reference for review/submission, not a replacement
+# for the original multi-file project. The modules import one another by filename,
+# so run the original project using its original folder structure.
+
+
+#==============================================================================
+# SOURCE FILE: network.py
+#==============================================================================
+
+"""
+network.py -- data model, CSV I/O, and the state-expanded search graph.
+
+This is the ONE place that defines what the graph is and what every edge costs.
+A* and Dijkstra (written later) both call TransitGraph.neighbors(), so they are
+guaranteed to use the exact same costs.
+
+--------------------------------------------------------------------------
+THE GRAPH (state-expanded, so transfers can be counted correctly)
+--------------------------------------------------------------------------
+Nodes
+  ("R", route_id, seq)  "I am on a vehicle of route_id that has JUST ARRIVED at its seq-th stop"
+                        (so every R-node was reached by riding at least one segment)
+  ("A", stop_id)        "I am standing at stop_id, having just got off a vehicle"
+  ("O",)                virtual Origin point of one query
+  ("D",)                virtual Destination point of one query
+
+Edges (cost in minutes)                                       kind
+  ride    (R,r,i)  -> (R,r,i+1)   ride time of that segment            "ride"
+  alight  (R,r,i)  -> (A,stop_i)  0                                    "alight"
+  walk    (A,s)    -> (A,s2)      walk time of the link                "walk"
+  board   (A,s)    -> (R,r,j)     headway/2 + TRANSFER PENALTY         "board"
+                                  + ride time of the first segment (j = next stop after s)
+  access  (O)      -> (R,r,j)     walk(origin->s) + headway/2          "access"  (NO penalty)
+                                  + ride time of the first segment
+  egress  (A,s)    -> (D)         walk(stop->dest)                     "egress"
+  direct  (O)      -> (D)         walk(origin->dest), if short         "direct"
+
+Boarding lands on the NEXT stop (it includes the first ride segment) so that a
+passenger can never "board and alight at the same stop" -- that would be a phantom
+journey leg that charges a wait and a penalty for nothing.
+
+Why this makes transfers right: the FIRST boarding is an 'access' edge (no
+penalty). Every later boarding has to leave from an ("A", stop) node, i.e. after
+getting off a vehicle, and that is a 'board' edge which carries the penalty.
+So  transfers = (number of 'board' edges on the path),  and walking before the
+first boarding never counts as a transfer.
+
+Origin/Destination are POINTS (x, y). The graph itself is immutable; the
+Origin/Destination edges are produced on the fly per query ("overlay").
+--------------------------------------------------------------------------
+"""
+from __future__ import annotations
+
+import csv
+import json
+import math
+import os
+from dataclasses import dataclass
+
+# ----------------------------------------------------------------------------
+# Cost-model / physics parameters (stored in config.json next to the CSVs)
+# ----------------------------------------------------------------------------
+DEFAULT_CONFIG = {
+    "transfer_penalty_min": 5.0,   # p: minutes added for every boarding after the first
+    "wait_factor": 0.5,            # expected wait = wait_factor * headway   (random arrivals)
+    "walk_speed_kmh": 4.8,         # 80 m/min
+    "walk_detour": 1.2,            # real walking path is 1.2x the straight line
+    "access_radius_km": 0.6,       # max walk from origin to a boarding stop / from a stop to dest
+    "walk_cap_km": 1.5,            # origin->dest direct walking allowed only up to this
+    "v_max_kmh": 40.0,             # fastest speed of ANY edge; used by the heuristic
+}
+
+DATASET_FILES = ["stops.csv", "routes.csv", "route_stops.csv", "walk_links.csv"]
+
+
+def dist_km(p, q) -> float:
+    return math.hypot(p[0] - q[0], p[1] - q[1])
+
+
+# ----------------------------------------------------------------------------
+# Plain data containers
+# ----------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Stop:
+    id: str
+    name: str
+    x: float
+    y: float
+
+    @property
+    def pos(self):
+        return (self.x, self.y)
+
+
+@dataclass
+class Route:
+    """One DIRECTION of a service. stops[i] is visited at position i.
+
+    ride[i] = minutes from stops[i-1] to stops[i].
+      - normal route: ride[0] == 0
+      - loop route:   ride[0] = minutes from the LAST stop back to stops[0]
+        (the vehicle keeps circulating; stops are NOT repeated at the end)
+    """
+    id: str
+    name: str
+    mode: str          # "bus" | "metro"
+    headway: float     # minutes between vehicles
+    loop: bool
+    stops: list
+    ride: list
+
+
+class Network:
+    def __init__(self, stops, routes, walk_links, config=None):
+        self.config = {**DEFAULT_CONFIG, **(config or {})}
+        self.stops = {s.id: s for s in stops}
+        self.routes = {r.id: r for r in routes}
+        self.walk_links = list(walk_links)  # (a, b, walk_min) undirected
+        self.walk_adj = {sid: [] for sid in self.stops}
+        for a, b, minutes in self.walk_links:
+            self.walk_adj[a].append((b, minutes))
+            self.walk_adj[b].append((a, minutes))
+        # where can a passenger board? (not at the last stop of a non-loop route)
+        # entries are (route_id, i, j): board at position i, first segment ends at position j
+        self.board_at = {sid: [] for sid in self.stops}
+        for r in self.routes.values():
+            n = len(r.stops)
+            for i, sid in enumerate(r.stops):
+                if r.loop:
+                    self.board_at[sid].append((r.id, i, (i + 1) % n))
+                elif i < n - 1:
+                    self.board_at[sid].append((r.id, i, i + 1))
+
+    # -- construction -------------------------------------------------------
+    @classmethod
+    def from_dict(cls, raw):
+        stops = [Stop(s["id"], s.get("name", s["id"]), float(s["x"]), float(s["y"])) for s in raw["stops"]]
+        routes = [
+            Route(r["id"], r.get("name", r["id"]), r["mode"], float(r["headway"]), bool(r.get("loop", False)),
+                  list(r["stops"]), [float(t) for t in r["ride"]])
+            for r in raw["routes"]
+        ]
+        links = [(w["a"], w["b"], float(w["walk_min"])) for w in raw.get("walk_links", [])]
+        return cls(stops, routes, links, raw.get("config"))
+
+    @classmethod
+    def from_dir(cls, path):
+        return cls.from_dict(read_raw(path))
+
+    # -- helpers --------------------------------------------------------------
+    def walk_minutes(self, d_km: float) -> float:
+        c = self.config
+        return d_km * c["walk_detour"] * 60.0 / c["walk_speed_kmh"]
+
+    def query(self, origin, dest, transfer_penalty=None) -> "Query":
+        p = self.config["transfer_penalty_min"] if transfer_penalty is None else transfer_penalty
+        return Query(tuple(origin), tuple(dest), float(p))
+
+
+@dataclass(frozen=True)
+class Query:
+    origin: tuple
+    dest: tuple
+    transfer_penalty: float
+
+
+# ----------------------------------------------------------------------------
+# The graph used by BOTH search algorithms
+# ----------------------------------------------------------------------------
+ORIGIN = ("O",)
+DEST = ("D",)
+
+
+class TransitGraph:
+    def __init__(self, net: Network):
+        self.net = net
+        c = net.config
+        self.wait_factor = c["wait_factor"]
+        self.radius = c["access_radius_km"]
+        self.walk_cap = c["walk_cap_km"]
+        self.v_max = c["v_max_kmh"] / 60.0  # km per minute
+
+    # -- node bookkeeping -----------------------------------------------------
+    def static_nodes(self):
+        for r in self.net.routes.values():
+            for i in range(len(r.stops)):
+                yield ("R", r.id, i)
+        for sid in self.net.stops:
+            yield ("A", sid)
+
+    def all_nodes(self):
+        yield from self.static_nodes()
+        yield ORIGIN
+        yield DEST
+
+    def position(self, node, q: Query):
+        t = node[0]
+        if t == "R":
+            return self.net.stops[self.net.routes[node[1]].stops[node[2]]].pos
+        if t == "A":
+            return self.net.stops[node[1]].pos
+        return q.origin if t == "O" else q.dest
+
+    # -- edges -----------------------------------------------------------------
+    def neighbors(self, node, q: Query):
+        """Yield (next_node, cost_minutes, kind). Single source of truth for costs."""
+        net = self.net
+        t = node[0]
+
+        if t == "R":
+            _, rid, i = node
+            r = net.routes[rid]
+            n = len(r.stops)
+            if r.loop:
+                j = (i + 1) % n
+                yield ("R", rid, j), r.ride[j], "ride"
+            elif i + 1 < n:
+                yield ("R", rid, i + 1), r.ride[i + 1], "ride"
+            yield ("A", r.stops[i]), 0.0, "alight"
+
+        elif t == "A":
+            sid = node[1]
+            for sid2, minutes in net.walk_adj[sid]:
+                yield ("A", sid2), minutes, "walk"
+            for rid, i, j in net.board_at[sid]:
+                r = net.routes[rid]
+                yield ("R", rid, j), self.wait_factor * r.headway + q.transfer_penalty + r.ride[j], "board"
+            d = dist_km(net.stops[sid].pos, q.dest)
+            if d <= self.radius:
+                yield DEST, net.walk_minutes(d), "egress"
+
+        elif t == "O":
+            for sid, s in net.stops.items():
+                d = dist_km(s.pos, q.origin)
+                if d <= self.radius:
+                    walk = net.walk_minutes(d)
+                    for rid, i, j in net.board_at[sid]:
+                        r = net.routes[rid]
+                        yield ("R", rid, j), walk + self.wait_factor * r.headway + r.ride[j], "access"  # no penalty
+            d = dist_km(q.origin, q.dest)
+            if d <= self.walk_cap:
+                yield DEST, net.walk_minutes(d), "direct"
+        # DEST has no outgoing edges
+
+    # -- heuristic ---------------------------------------------------------------
+    def heuristic(self, node, q: Query) -> float:
+        """h(n) = straight-line distance to destination / fastest speed anywhere (minutes).
+
+        Admissible: no edge covers more than v_max km per minute and waiting /
+        penalties are >= 0, so the real remaining cost can never be smaller.
+        Consistent: h(u) - h(v) <= dist(u,v)/v_max <= cost(u,v).
+        """
+        if node == DEST:
+            return 0.0
+        return dist_km(self.position(node, q), q.dest) / self.v_max
+
+
+# ----------------------------------------------------------------------------
+# CSV reading / writing (format lives here so generator & loader never drift)
+# ----------------------------------------------------------------------------
+def read_raw(path) -> dict:
+    """Read a dataset folder into plain dicts (no validation, no objects)."""
+    def rows(name):
+        with open(os.path.join(path, name), newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    stops = [{"id": r["stop_id"], "name": r["name"], "x": float(r["x_km"]), "y": float(r["y_km"])}
+             for r in rows("stops.csv")]
+
+    seqs = {}
+    for r in rows("route_stops.csv"):
+        seqs.setdefault(r["route_id"], []).append((int(r["seq"]), r["stop_id"], float(r["ride_min_from_prev"])))
+
+    routes = []
+    for r in rows("routes.csv"):
+        items = sorted(seqs.get(r["route_id"], []))
+        routes.append({
+            "id": r["route_id"], "name": r["name"], "mode": r["mode"],
+            "headway": float(r["headway_min"]), "loop": r["loop"] == "1",
+            "stops": [s for _, s, _ in items], "ride": [t for _, _, t in items],
+            "seqs": [q for q, _, _ in items],
+        })
+
+    links = [{"a": r["stop_a"], "b": r["stop_b"], "distance_km": float(r["distance_km"]),
+              "walk_min": float(r["walk_min"])} for r in rows("walk_links.csv")]
+
+    with open(os.path.join(path, "config.json"), encoding="utf-8") as f:
+        config = json.load(f)
+    meta = {}
+    mp = os.path.join(path, "metadata.json")
+    if os.path.exists(mp):
+        with open(mp, encoding="utf-8") as f:
+            meta = json.load(f)
+    return {"stops": stops, "routes": routes, "walk_links": links, "config": config, "metadata": meta}
+
+
+def _write_csv(path, header, rows):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def write_dataset(path, stops, routes, walk_links, config):
+    """stops: list[Stop]; routes: list[Route]; walk_links: list of (a, b, distance_km, walk_min)."""
+    os.makedirs(path, exist_ok=True)
+    _write_csv(os.path.join(path, "stops.csv"), ["stop_id", "name", "x_km", "y_km"],
+               [(s.id, s.name, f"{s.x:.3f}", f"{s.y:.3f}") for s in stops])
+    _write_csv(os.path.join(path, "routes.csv"), ["route_id", "name", "mode", "headway_min", "loop"],
+               [(r.id, r.name, r.mode, f"{r.headway:g}", int(r.loop)) for r in routes])
+    rs = []
+    for r in routes:
+        for i, (sid, t) in enumerate(zip(r.stops, r.ride)):
+            rs.append((r.id, i, sid, f"{t:.2f}"))
+    _write_csv(os.path.join(path, "route_stops.csv"), ["route_id", "seq", "stop_id", "ride_min_from_prev"], rs)
+    _write_csv(os.path.join(path, "walk_links.csv"), ["stop_a", "stop_b", "distance_km", "walk_min"],
+               [(a, b, f"{d:.3f}", f"{m:.2f}") for a, b, d, m in walk_links])
+    with open(os.path.join(path, "config.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(config, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+
+#==============================================================================
+# SOURCE FILE: astar.py
+#==============================================================================
+
+"""
+astar.py -- A* and Dijkstra as ONE search function.
+
+The whole idea (for the viva):
+
+    f(n) = g(n) + h(n)
+
+    g(n)  cost of the best path found so far from Origin to n       (known)
+    h(n)  estimate of the remaining cost from n to Destination      (guess)
+
+The search always expands the open node with the smallest f.
+    - With h(n) = 0 for every node, f = g and this IS Dijkstra's algorithm.
+    - With h(n) = straight-line distance / v_max, it is A*.
+Because both are the same function with only h changed, any difference in the
+number of expanded states is caused by the heuristic and nothing else.
+
+Both use TransitGraph.neighbors(), so they see exactly the same edges and costs.
+"""
+from __future__ import annotations
+
+import heapq
+import itertools
+import math
+import statistics
+import time
+from dataclasses import dataclass, field
+
+from network import DEST, ORIGIN, TransitGraph, Query
+
+
+@dataclass
+class SearchResult:
+    found: bool
+    cost: float = math.inf       # total generalized cost in minutes (inf if no route)
+    path: list = field(default_factory=list)    # nodes from Origin to Destination
+    kinds: list = field(default_factory=list)   # edge kind for each step of the path
+    expanded: int = 0            # states removed from the open list and expanded
+    generated: int = 0           # states pushed onto the open list
+    transfers: int = 0           # boardings after the first = number of "board" edges
+
+
+def search(graph: TransitGraph, q: Query, h_weight: float = 1.0, trace: list | None = None) -> SearchResult:
+    """Best-first search from Origin to Destination.
+
+    h_weight = 1  -> A*        (admissible, consistent heuristic -> optimal)
+    h_weight = 0  -> Dijkstra  (no guidance)
+    h_weight > 1  -> weighted A* (faster but may be suboptimal; only used for experiments)
+
+    trace: pass an empty list to receive every expanded node in expansion order (the website uses
+    this to replay the search). It never changes the result; leave it as None for timing runs.
+    """
+    h_cache = {}
+
+    def h(n):
+        if h_weight == 0:
+            return 0.0
+        v = h_cache.get(n)
+        if v is None:
+            v = h_cache[n] = h_weight * graph.heuristic(n, q)
+        return v
+
+    g = {ORIGIN: 0.0}          # best known cost from Origin to each node
+    parent = {}                # node -> (previous node, kind of edge used to reach it)
+    closed = set()             # nodes already expanded; their g is final
+    tie = itertools.count()    # tie-breaker, see below
+    open_heap = [(h(ORIGIN), next(tie), ORIGIN)]
+    expanded = 0
+    generated = 1
+
+    while open_heap:
+        _, _, u = heapq.heappop(open_heap)
+
+        if u in closed:
+            continue           # stale duplicate (a cheaper copy of u was already expanded)
+        closed.add(u)
+
+        if u == DEST:          # first time the goal is POPPED its g is optimal
+            break
+
+        expanded += 1
+        if trace is not None:
+            trace.append(u)
+        gu = g[u]
+        for v, w, kind in graph.neighbors(u, q):
+            if v in closed:
+                continue       # safe only because h is consistent (checked by validate.py)
+            new_g = gu + w
+            if new_g < g.get(v, math.inf):      # found a cheaper way to reach v
+                g[v] = new_g
+                parent[v] = (u, kind)
+                heapq.heappush(open_heap, (new_g + h(v), next(tie), v))
+                generated += 1
+
+    if DEST not in closed:
+        return SearchResult(False, expanded=expanded, generated=generated)
+
+    path, kinds, node = [DEST], [], DEST
+    while node != ORIGIN:
+        node, kind = parent[node]
+        path.append(node)
+        kinds.append(kind)
+    path.reverse()
+    kinds.reverse()
+    return SearchResult(True, g[DEST], path, kinds, expanded, generated,
+                        transfers=sum(1 for k in kinds if k == "board"))
+
+
+def astar(graph: TransitGraph, q: Query) -> SearchResult:
+    return search(graph, q, h_weight=1.0)
+
+
+def dijkstra(graph: TransitGraph, q: Query) -> SearchResult:
+    return search(graph, q, h_weight=0.0)
+
+
+def time_search(fn, graph, q, repeats=200):
+    """Median wall-clock time of fn(graph, q) in microseconds, plus the result of the last run.
+
+    One search on a tiny network takes microseconds, so a single measurement is mostly noise.
+    We repeat it and take the median (robust to the occasional slow run).
+    """
+    result = None
+    times = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        result = fn(graph, q)
+        times.append((time.perf_counter() - t0) * 1e6)
+    return result, statistics.median(times)
+
+
+#==============================================================================
+# SOURCE FILE: journey.py
+#==============================================================================
+
+"""
+journey.py -- turn a SearchResult (a list of graph nodes) into something a person can read.
+
+The search only knows one number per edge ("cost"). Here we take the found path apart and
+split every edge's cost into what it is made of:
+
+    ride     minutes spent in a vehicle
+    wait     expected waiting time at the stop (headway / 2)
+    walk     minutes walking (to the first stop, between stops, from the last stop)
+    penalty  the transfer penalty (charged on every boarding after the first)
+
+and we build a list of "legs" (walk leg / ride leg) that the website will draw.
+
+SAFETY NET: ride + wait + walk + penalty must equal the cost the search reported. Journey.check()
+verifies this, so the breakdown can never drift away from the real cost model.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from network import DEST, ORIGIN, TransitGraph, Query, dist_km
+
+
+@dataclass
+class Journey:
+    ride: float = 0.0
+    wait: float = 0.0
+    walk: float = 0.0
+    penalty: float = 0.0
+    transfers: int = 0
+    vehicle_stops: int = 0       # number of stop-to-stop segments spent inside vehicles
+    distance_km: float = 0.0     # straight-line distance of all ride and walk segments
+    legs: list = field(default_factory=list)
+
+    @property
+    def total(self) -> float:
+        return self.ride + self.wait + self.walk + self.penalty
+
+    def check(self, search_cost: float, tol: float = 1e-6):
+        if abs(self.total - search_cost) > tol:
+            raise AssertionError(f"breakdown {self.total:.6f} != search cost {search_cost:.6f}")
+
+
+def _base(route_id: str) -> str:
+    return route_id.rsplit("_", 1)[0]          # "B3_out" -> "B3"
+
+
+def breakdown(graph: TransitGraph, q: Query, result, verify: bool = True) -> Journey:
+    """verify=True asserts the parts add up to result.cost. Pass verify=False when the path was
+    found with a DIFFERENT cost (e.g. the shortest-distance baseline) and you only want to
+    evaluate it under the real time-based cost model."""
+    net = graph.net
+    wf = graph.wait_factor
+    j = Journey()
+    cur = None                                  # the ride leg currently being built
+
+    def pos(sid):
+        return net.stops[sid].pos
+
+    def walk_leg(frm, to, minutes, km):
+        j.walk += minutes
+        j.distance_km += km
+        j.legs.append({"kind": "walk", "from": frm, "to": to, "minutes": minutes, "km": km})
+
+    def start_ride(route, board_idx, first_idx, wait, penalty):
+        nonlocal cur
+        j.wait += wait
+        j.penalty += penalty
+        j.ride += route.ride[first_idx]
+        j.vehicle_stops += 1
+        seg_km = dist_km(pos(route.stops[board_idx]), pos(route.stops[first_idx]))
+        j.distance_km += seg_km
+        cur = {"kind": "ride", "route": _base(route.id), "route_id": route.id, "name": route.name,
+               "mode": route.mode, "stops": [route.stops[board_idx], route.stops[first_idx]],
+               "wait": wait, "penalty": penalty, "ride": route.ride[first_idx], "km": seg_km}
+        j.legs.append(cur)
+
+    for (u, v, kind) in zip(result.path, result.path[1:], result.kinds):
+        if kind == "access":                    # Origin -> first vehicle (no penalty)
+            route = net.routes[v[1]]
+            i = (v[2] - 1) % len(route.stops)
+            stop = route.stops[i]
+            d = dist_km(q.origin, pos(stop))
+            if d > 0:
+                walk_leg("origin", stop, net.walk_minutes(d), d)
+            start_ride(route, i, v[2], wf * route.headway, 0.0)
+
+        elif kind == "board":                   # a TRANSFER: wait + penalty + first segment
+            route = net.routes[v[1]]
+            i = (v[2] - 1) % len(route.stops)
+            start_ride(route, i, v[2], wf * route.headway, q.transfer_penalty)
+            j.transfers += 1
+
+        elif kind == "ride":
+            route = net.routes[u[1]]
+            nxt = route.stops[v[2]]
+            seg_km = dist_km(pos(route.stops[u[2]]), pos(nxt))
+            j.ride += route.ride[v[2]]
+            j.vehicle_stops += 1
+            j.distance_km += seg_km
+            cur["stops"].append(nxt)
+            cur["ride"] += route.ride[v[2]]
+            cur["km"] += seg_km
+
+        elif kind == "alight":
+            cur = None
+
+        elif kind == "walk":                    # stop -> nearby stop on foot
+            a, b = u[1], v[1]
+            minutes = next(m for s, m in net.walk_adj[a] if s == b)
+            walk_leg(a, b, minutes, dist_km(pos(a), pos(b)))
+
+        elif kind == "egress":                  # last stop -> destination point
+            d = dist_km(pos(u[1]), q.dest)
+            if d > 0:
+                walk_leg(u[1], "destination", net.walk_minutes(d), d)
+
+        elif kind == "direct":                  # walk the whole way
+            d = dist_km(q.origin, q.dest)
+            walk_leg("origin", "destination", net.walk_minutes(d), d)
+
+    if verify:
+        j.check(result.cost)
+    return j
+
+
+#==============================================================================
+# SOURCE FILE: oracle.py
+#==============================================================================
+
+"""
+oracle.py -- reference solvers used ONLY for validation.
+
+These are NOT the project's A*/Dijkstra (you will write those yourself next).
+They exist so the dataset, the graph and the heuristic can be checked against
+answers obtained in other ways:
+
+  graph_dijkstra()    plain Dijkstra over TransitGraph (checks the graph builds sensible edges)
+  reverse_distances() exact remaining cost h*(n) from every node to Destination (to test h <= h*)
+  brute_force()       enumerates whole JOURNEYS (rides + walks) straight from the raw tables,
+                      without touching TransitGraph, so it can catch graph-construction bugs
+"""
+from __future__ import annotations
+
+import heapq
+import math
+
+from network import DEST, ORIGIN, TransitGraph, dist_km
+
+
+def graph_dijkstra(graph: TransitGraph, q):
+    """Return dict(cost, path, kinds, rides, transfers, max_walk_chain) or None if unreachable."""
+    dist = {ORIGIN: 0.0}
+    prev = {}
+    heap = [(0.0, 0, ORIGIN)]
+    tie = 0
+    done = set()
+    while heap:
+        d, _, u = heapq.heappop(heap)
+        if u in done:
+            continue
+        done.add(u)
+        if u == DEST:
+            break
+        for v, w, kind in graph.neighbors(u, q):
+            nd = d + w
+            if nd < dist.get(v, math.inf) - 1e-12:
+                dist[v] = nd
+                prev[v] = (u, kind)
+                tie += 1
+                heapq.heappush(heap, (nd, tie, v))
+    if DEST not in done:
+        return None
+    path, kinds, node = [DEST], [], DEST
+    while node != ORIGIN:
+        node, kind = prev[node][0], prev[node][1]
+        kinds.append(kind)
+        path.append(node)
+    path.reverse()
+    kinds.reverse()
+    rides = sum(1 for k in kinds if k in ("access", "board"))
+    chain = best = 0
+    for k in kinds:
+        chain = chain + 1 if k == "walk" else 0
+        best = max(best, chain)
+    return {"cost": dist[DEST], "path": path, "kinds": kinds, "rides": rides,
+            "transfers": sum(1 for k in kinds if k == "board"), "max_walk_chain": best}
+
+
+def reverse_distances(graph: TransitGraph, q):
+    """h*(n): exact cheapest remaining cost from node n to Destination, for every node that can reach it."""
+    rev = {}
+    for u in graph.all_nodes():
+        for v, w, _ in graph.neighbors(u, q):
+            rev.setdefault(v, []).append((u, w))
+    dist = {DEST: 0.0}
+    heap = [(0.0, 0, DEST)]
+    tie = 0
+    while heap:
+        d, _, v = heapq.heappop(heap)
+        if d > dist.get(v, math.inf):
+            continue
+        for u, w in rev.get(v, ()):
+            nd = d + w
+            if nd < dist.get(u, math.inf) - 1e-12:
+                dist[u] = nd
+                tie += 1
+                heapq.heappush(heap, (nd, tie, u))
+    return dist
+
+
+def brute_force(net, q, max_rides=4, max_walks=2, bound=math.inf):
+    """Cheapest journey found by enumerating every combination of rides and walks.
+
+    Works from net.routes / net.stops / net.walk_adj only. Limits: at most `max_rides`
+    vehicle legs and `max_walks` consecutive walk links between legs. Branches costing
+    >= the best known (or `bound`) are pruned (valid, since all costs are >= 0).
+    Returns the best cost (< bound) or None when nothing cheaper than `bound` exists.
+    """
+    cfg = net.config
+    radius, cap, wf = cfg["access_radius_km"], cfg["walk_cap_km"], cfg["wait_factor"]
+    p = q.transfer_penalty
+    best = [bound]
+    found = [False]
+
+    def consider(c):
+        if c < best[0] - 1e-12:
+            best[0] = c
+            found[0] = True
+
+    d0 = dist_km(q.origin, q.dest)
+    if d0 <= cap:
+        consider(net.walk_minutes(d0))
+
+    def rides_from(r, i):
+        """(alight index, minutes riding) for every stop reachable on r from position i."""
+        n = len(r.stops)
+        out, total = [], 0.0
+        if r.loop:
+            for k in range(1, n):
+                total += r.ride[(i + k) % n]
+                out.append(((i + k) % n, total))
+        else:
+            for j in range(i + 1, n):
+                total += r.ride[j]
+                out.append((j, total))
+        return out
+
+    def boardings(sid):
+        for r in net.routes.values():
+            n = len(r.stops)
+            for i, s in enumerate(r.stops):
+                if s == sid and (r.loop or i < n - 1):
+                    yield r, i
+
+    def after_alight(stop, cost, rides_used):
+        stack = [(stop, 0.0, 0, frozenset([stop]))]
+        while stack:
+            u, wcost, k, seen = stack.pop()
+            total = cost + wcost
+            if total >= best[0]:
+                continue
+            d = dist_km(net.stops[u].pos, q.dest)
+            if d <= radius:
+                consider(total + net.walk_minutes(d))
+            if rides_used < max_rides:
+                for r, i in boardings(u):
+                    base = total + wf * r.headway + p
+                    for j, rt in rides_from(r, i):
+                        if base + rt < best[0]:
+                            after_alight(r.stops[j], base + rt, rides_used + 1)
+            if k < max_walks:
+                for v, m in net.walk_adj[u]:
+                    if v not in seen:
+                        stack.append((v, wcost + m, k + 1, seen | {v}))
+
+    for sid, s in net.stops.items():
+        d = dist_km(s.pos, q.origin)
+        if d <= radius:
+            acc = net.walk_minutes(d)
+            for r, i in boardings(sid):
+                base = acc + wf * r.headway
+                for j, rt in rides_from(r, i):
+                    if base + rt < best[0]:
+                        after_alight(r.stops[j], base + rt, 1)
+
+    return best[0] if found[0] else None
+
+
+#==============================================================================
+# SOURCE FILE: service.py
+#==============================================================================
+
+"""
+service.py -- everything the website needs, as plain Python functions (no web framework here).
+
+    server.py (FastAPI)  ->  service.py  ->  astar.py / journey.py / network.py   (the source of truth)
+
+Every number shown in the planner comes from calling the real algorithms in this module.
+Every number shown on the experiments dashboard is read from the CSV files in results/.
+Nothing is computed or invented in the browser.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import threading
+from functools import lru_cache
+
+from astar import astar, dijkstra, search, time_search
+from journey import breakdown
+from network import DEST, ORIGIN, Network, TransitGraph, dist_km
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+CITY_DIR = os.path.join(ROOT, "data", "synthetic_city")
+RESULTS_DIR = os.path.join(ROOT, "results")
+
+# One colour per line, fixed by line id so the same line has the same colour everywhere.
+# (palettes checked with the dataviz validator; the map also prints a badge on every line)
+METRO_COLORS = ["#c8102e", "#0b4f9c", "#6b2c91", "#1d6b3a"]
+BUS_COLORS = ["#eb6834", "#1baf7a", "#b98300", "#e87ba4", "#008300", "#6250d6", "#1496b8", "#b04e1e"]
+
+ALGOS = {"astar": astar, "dijkstra": dijkstra}
+
+
+class UserError(ValueError):
+    """A problem with the request itself (shown to the user as a 400)."""
+
+
+# ----------------------------------------------------------------------------
+# the city (loaded once)
+# ----------------------------------------------------------------------------
+class City:
+    def __init__(self, path):
+        self.path = path
+        self.raw = None
+        self.net = Network.from_dir(path)
+        self.graph = TransitGraph(self.net)
+        self.lock = threading.Lock()          # the search is pure Python; keep timings clean
+        self.lines = self._build_lines()
+        self.payload = self._build_payload()
+
+    def _build_lines(self):
+        from network import read_raw
+        self.raw = read_raw(self.path)
+        lines, metro_i, bus_i = {}, 0, 0
+        for r in self.net.routes.values():
+            if not r.id.endswith("_out"):
+                continue
+            base = r.id[:-4]
+            if r.mode == "metro":
+                color = METRO_COLORS[metro_i % len(METRO_COLORS)]
+                metro_i += 1
+            else:
+                color = BUS_COLORS[bus_i % len(BUS_COLORS)]
+                bus_i += 1
+            lines[base] = {"code": base, "name": re.sub(r"\s*\((out|in)\)$", "", r.name), "mode": r.mode,
+                           "headway": r.headway, "loop": r.loop, "color": color, "stops": list(r.stops),
+                           "ride_minutes": round(sum(r.ride), 2)}
+        return lines
+
+    def _build_payload(self):
+        serve = {sid: [] for sid in self.net.stops}
+        for code, ln in self.lines.items():
+            for s in dict.fromkeys(ln["stops"]):
+                serve[s].append(code)
+        stops = []
+        for sid, s in self.net.stops.items():
+            codes = serve[sid]
+            modes = sorted({self.lines[c]["mode"] for c in codes})
+            stops.append({"id": sid, "name": s.name, "x": s.x, "y": s.y, "lines": codes, "modes": modes,
+                          "interchange": len(codes) >= 2, "metro": "metro" in modes})
+        pos = {s["id"]: (s["x"], s["y"]) for s in stops}
+        lines = []
+        for code, ln in self.lines.items():
+            seq = ln["stops"] + ([ln["stops"][0]] if ln["loop"] else [])
+            lines.append({**{k: v for k, v in ln.items() if k != "stops"}, "stop_ids": ln["stops"],
+                          "coords": [pos[s] for s in seq]})
+        walks = [{"a": a, "b": b, "minutes": m, "coords": [pos[a], pos[b]]} for a, b, m in self.net.walk_links]
+        meta = self.raw["metadata"]
+        size = meta["parameters"]["city_size_km"]
+        return {"synthetic": True, "notice": meta["notice"], "name": meta["name"], "seed": meta["seed"],
+                "size_km": size, "stops": stops, "lines": lines, "walks": walks,
+                "config": self.net.config, "counts": meta["counts"]}
+
+
+_city = None
+_city_lock = threading.Lock()
+
+
+def get_city() -> City:
+    global _city
+    with _city_lock:
+        if _city is None:
+            _city = City(CITY_DIR)
+        return _city
+
+
+def city_payload():
+    return get_city().payload
+
+
+# ----------------------------------------------------------------------------
+# planning a trip
+# ----------------------------------------------------------------------------
+_POINT = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
+
+
+def _endpoint(city: City, spec: str):
+    """'S037' (a stop) or '4.2,7.9' (a free point in km). Returns (position, description)."""
+    if spec in city.net.stops:
+        s = city.net.stops[spec]
+        return s.pos, {"type": "stop", "id": s.id, "name": s.name, "x": s.x, "y": s.y}
+    m = _POINT.match(spec or "")
+    if m:
+        x, y = float(m.group(1)), float(m.group(2))
+        size = city.payload["size_km"]
+        if not (-0.5 <= x <= size + 0.5 and -0.5 <= y <= size + 0.5):
+            raise UserError("That point is outside the city map.")
+        return (x, y), {"type": "point", "id": None, "name": f"Point ({x:.2f}, {y:.2f} km)", "x": x, "y": y}
+    raise UserError(f"Unknown stop or point: {spec!r}")
+
+
+def _leg_payload(city: City, leg, o_desc, d_desc):
+    pos = {sid: (s.x, s.y) for sid, s in city.net.stops.items()}
+
+    def where(ref):
+        if ref == "origin":
+            return (o_desc["x"], o_desc["y"])
+        if ref == "destination":
+            return (d_desc["x"], d_desc["y"])
+        return pos[ref]
+
+    if leg["kind"] == "ride":
+        line = city.lines[leg["route"]]
+        return {"kind": "ride", "line": leg["route"], "name": line["name"], "mode": line["mode"],
+                "color": line["color"], "headway": line["headway"], "stop_ids": leg["stops"],
+                "stop_names": [city.net.stops[s].name for s in leg["stops"]],
+                "coords": [pos[s] for s in leg["stops"]], "ride_min": round(leg["ride"], 3),
+                "wait_min": round(leg["wait"], 3), "penalty_min": round(leg["penalty"], 3),
+                "km": round(leg["km"], 3)}
+    a, b = leg["from"], leg["to"]
+    return {"kind": "walk", "from": a, "to": b,
+            "from_name": {"origin": o_desc["name"]}.get(a, city.net.stops[a].name if a in city.net.stops else a),
+            "to_name": {"destination": d_desc["name"]}.get(b, city.net.stops[b].name if b in city.net.stops else b),
+            "coords": [where(a), where(b)], "walk_min": round(leg["minutes"], 3), "km": round(leg["km"], 3)}
+
+
+def _trace_payload(city: City, nodes):
+    """Expanded graph nodes -> [stop_id or 'O', kind] so the browser can replay the search on the map."""
+    out = []
+    for n in nodes:
+        if n == ORIGIN:
+            out.append(["O", "O"])
+        elif n[0] == "R":
+            out.append([city.net.routes[n[1]].stops[n[2]], "R"])
+        elif n[0] == "A":
+            out.append([n[1], "A"])
+    return out
+
+
+def _summary(legs):
+    """'M2 > M1 > B3' from the raw journey legs (journey.py names the line key 'route')."""
+    rides = [l["route"] for l in legs if l["kind"] == "ride"]
+    return " > ".join(rides) if rides else "Walk"
+
+
+def plan(origin: str, dest: str, algo: str = "astar", penalty: float = 5.0, replay: bool = False,
+         repeats: int = 15):
+    """Find the best route with the real A* / Dijkstra and describe it for the browser."""
+    if algo not in ALGOS:
+        raise UserError(f"Unknown algorithm {algo!r}; use 'astar' or 'dijkstra'.")
+    if not 0 <= penalty <= 60:
+        raise UserError("Transfer penalty must be between 0 and 60 minutes.")
+    city = get_city()
+    o_pos, o_desc = _endpoint(city, origin)
+    d_pos, d_desc = _endpoint(city, dest)
+    if dist_km(o_pos, d_pos) < 1e-9:
+        raise UserError("Start and destination are the same place.")
+    q = city.net.query(o_pos, d_pos, penalty)
+
+    with city.lock:
+        runs = {name: time_search(fn, city.graph, q, repeats) for name, fn in ALGOS.items()}
+        res, t_us = runs[algo]
+        trace = []
+        if replay:
+            search(city.graph, q, 1.0 if algo == "astar" else 0.0, trace=trace)
+
+    compare = {name: {"found": r.found, "cost": round(r.cost, 4) if r.found else None, "expanded": r.expanded,
+                      "generated": r.generated, "time_us": round(t, 2)} for name, (r, t) in runs.items()}
+    compare["same_cost"] = (runs["astar"][0].found == runs["dijkstra"][0].found and
+                            (not res.found or abs(runs["astar"][0].cost - runs["dijkstra"][0].cost) < 1e-6))
+
+    out = {"ok": True, "found": res.found, "algo": algo, "penalty": penalty, "origin": o_desc, "dest": d_desc,
+           "stats": {"expanded": res.expanded, "generated": res.generated, "time_us": round(t_us, 2)},
+           "compare": compare, "graph": {"nodes": len(list(city.graph.static_nodes())) + 2}}
+    if replay:
+        out["trace"] = _trace_payload(city, trace)
+    if not res.found:
+        out["message"] = ("No route found. A start or end point more than "
+                          f"{int(city.net.config['access_radius_km'] * 1000)} m from every stop can only be walked "
+                          f"when the whole trip is under {city.net.config['walk_cap_km']} km.")
+        return out
+
+    jn = breakdown(city.graph, q, res)                     # asserts ride+wait+walk+penalty == cost
+    legs = [_leg_payload(city, l, o_desc, d_desc) for l in jn.legs]
+    out.update({
+        "cost": round(res.cost, 4),
+        "breakdown": {"ride": round(jn.ride, 4), "wait": round(jn.wait, 4), "walk": round(jn.walk, 4),
+                      "penalty": round(jn.penalty, 4)},
+        "transfers": jn.transfers, "vehicle_stops": jn.vehicle_stops, "distance_km": round(jn.distance_km, 3),
+        "summary": _summary(jn.legs), "legs": legs})
+    return out
+
+
+def sweep(origin: str, dest: str, max_penalty: int = 30, step: int = 1):
+    """Re-plan one trip at many penalties (A*) so the browser can show how the route reacts."""
+    city = get_city()
+    o_pos, o_desc = _endpoint(city, origin)
+    d_pos, d_desc = _endpoint(city, dest)
+    if dist_km(o_pos, d_pos) < 1e-9:
+        raise UserError("Start and destination are the same place.")
+    points = []
+    with city.lock:
+        for p in range(0, max_penalty + 1, step):
+            q = city.net.query(o_pos, d_pos, float(p))
+            res = astar(city.graph, q)
+            if not res.found:
+                return {"ok": True, "found": False, "points": []}
+            jn = breakdown(city.graph, q, res)
+            points.append({"penalty": p, "cost": round(res.cost, 4), "transfers": res.transfers,
+                           "ride": round(jn.ride, 4), "wait": round(jn.wait, 4), "walk": round(jn.walk, 4),
+                           "penalty_min": round(jn.penalty, 4), "summary": _summary(jn.legs)})
+    changes = [b["penalty"] for a, b in zip(points, points[1:]) if a["summary"] != b["summary"]]
+    return {"ok": True, "found": True, "origin": o_desc, "dest": d_desc, "points": points,
+            "route_changes_at": changes}
+
+
+# ----------------------------------------------------------------------------
+# experiment results (read from the CSV files; never computed here)
+# ----------------------------------------------------------------------------
+def _num(v):
+    if v is None or v == "":
+        return v
+    try:
+        f = float(v)
+        return int(f) if re.fullmatch(r"-?\d+", v.strip()) else f
+    except ValueError:
+        return v
+
+
+def _read_csv(name):
+    path = os.path.join(RESULTS_DIR, name)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{name} not found. Run `python experiments.py` first.")
+    with open(path, newline="", encoding="utf-8") as f:
+        return [{k: _num(v) for k, v in row.items()} for row in csv.DictReader(f)]
+
+
+@lru_cache(maxsize=4)
+def _experiments_cached(stamp):
+    meta_path = os.path.join(RESULTS_DIR, "experiment_meta.json")
+    with open(meta_path, encoding="utf-8") as f:
+        meta = json.load(f)
+    # compact per-trip table: one row per trip with both algorithms side by side
+    rows = _read_csv("queries.csv")
+    by_trip = {}
+    for r in rows:
+        by_trip.setdefault((r["network"], r["pair_id"]), {})[r["algo"]] = r
+    trips = []
+    for (net, pid), d in by_trip.items():
+        a, b = d["astar"], d["dijkstra"]
+        trips.append({"network": net, "bucket": a["bucket"], "km": round(a["straight_km"], 2),
+                      "cost": a["cost"], "transfers": a["transfers"], "exp_astar": a["expanded"],
+                      "exp_dijkstra": b["expanded"], "t_astar": a["time_us"], "t_dijkstra": b["time_us"]})
+    base = _read_csv("baseline_queries.csv")
+    base_trips = [{"network": r["network"], "bucket": r["bucket"], "extra_pct": round(r["extra_pct"], 3),
+                   "extra_min": round(r["extra_min"], 3), "opt_transfers": r["opt_transfers"],
+                   "base_transfers": r["base_transfers"], "same_route": r["same_route"]} for r in base]
+    flips = _read_csv("penalty_flips.csv")
+    return {"meta": meta, "networks": _read_csv("networks.csv"), "comparison": _read_csv("summary_comparison.csv"),
+            "algorithms": _read_csv("summary_algorithms.csv"), "sweep": _read_csv("penalty_sweep_summary.csv"),
+            "baseline": _read_csv("baseline_summary.csv"), "trips": trips, "baseline_trips": base_trips,
+            "flips_total": len(flips), "flips": flips[:60]}
+
+
+def experiments_payload():
+    meta_path = os.path.join(RESULTS_DIR, "experiment_meta.json")
+    if not os.path.exists(meta_path):
+        raise FileNotFoundError("No experiment results found. Run `python experiments.py` first.")
+    return _experiments_cached(os.path.getmtime(meta_path))
+
+
+def demo_flips(limit: int = 12):
+    """Interesting trips (from penalty_flips.csv): the route changes when the penalty crosses a value."""
+    flips = experiments_payload()["flips"]
+    city = get_city()
+    out, seen = [], set()
+    for f in flips:
+        key = (f["origin"], f["dest"])
+        if f["origin"] not in city.net.stops or f["dest"] not in city.net.stops or key in seen:
+            continue
+        if f["extra_minutes_without_transfers"] < 1.0 or not 3 <= f["first_flip_penalty"] <= 20:
+            continue
+        seen.add(key)
+        out.append({"origin": f["origin"], "dest": f["dest"],
+                    "origin_name": city.net.stops[f["origin"]].name, "dest_name": city.net.stops[f["dest"]].name,
+                    "flip_penalty": round(f["first_flip_penalty"], 2), "transfers_before": f["transfers_before"],
+                    "transfers_after": f["transfers_after"],
+                    "extra_minutes": round(f["extra_minutes_without_transfers"], 2), "km": round(f["straight_km"], 1)})
+        if len(out) >= limit:
+            break
+    return out
+
+
+#==============================================================================
+# SOURCE FILE: server.py
+#==============================================================================
+
+"""
+server.py -- the website's web server (FastAPI). It is deliberately thin.
+
+    python server.py                 # then open http://127.0.0.1:8000
+    python server.py --port 8080 --open
+
+Architecture (each layer only talks to the one below it):
+
+    browser (web/)  ->  server.py (HTTP, validation)  ->  service.py (builds the JSON)
+                                                      ->  astar.py / journey.py / network.py
+                                                          (the algorithms: the source of truth)
+
+This file contains no routing logic and no numbers of its own. It checks the request, calls a function
+in service.py, and returns the result as JSON. Experiment charts are read from results/*.csv by service.py.
+
+Endpoints
+    GET /api/health
+    GET /api/city                      stops, lines (with colours), walking links, cost-model settings
+    GET /api/route?origin=&dest=&algo=&penalty=&replay=
+                                       best route with the real A* / Dijkstra, breakdown, legs, statistics
+    GET /api/sweep?origin=&dest=       the same trip re-planned at penalties 0..30 (A*)
+    GET /api/flips?limit=              real trips whose best route changes with the penalty (from the CSVs)
+    GET /api/experiments               everything the experiments page shows (from results/*.csv)
+    GET /results/<file>.csv            the raw experiment files
+"""
+from __future__ import annotations
+
+import argparse
+import threading
+import webbrowser
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+import service
+from service import UserError
+
+BASE = Path(__file__).resolve().parent
+WEB = BASE / "web"
+RESULTS = BASE / "results"
+
+app = FastAPI(title="Interchange route planner", version="1.0")
+
+
+def guarded(fn, *args, **kwargs):
+    """Turn the service layer's 'bad request' and 'no results yet' errors into clean HTTP errors."""
+    try:
+        return fn(*args, **kwargs)
+    except UserError as e:
+        raise HTTPException(400, str(e)) from e
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "results_available": (RESULTS / "experiment_meta.json").exists(),
+            "stops": len(service.get_city().net.stops)}
+
+
+@app.get("/api/city")
+def city():
+    return service.city_payload()
+
+
+@app.get("/api/route")
+def route(origin: str, dest: str, algo: Literal["astar", "dijkstra"] = "astar",
+          penalty: float = Query(5.0, ge=0, le=60), replay: int = Query(0, ge=0, le=1)):
+    return guarded(service.plan, origin, dest, algo=algo, penalty=penalty, replay=bool(replay))
+
+
+@app.get("/api/sweep")
+def sweep(origin: str, dest: str):
+    return guarded(service.sweep, origin, dest)
+
+
+@app.get("/api/flips")
+def flips(limit: int = Query(12, ge=1, le=50)):
+    return guarded(service.demo_flips, limit)
+
+
+@app.get("/api/experiments")
+def experiments():
+    return guarded(service.experiments_payload)
+
+
+@app.get("/")
+def index():
+    return FileResponse(WEB / "index.html")
+
+
+for folder in ("css", "js", "fonts", "vendor"):
+    app.mount(f"/{folder}", StaticFiles(directory=WEB / folder), name=folder)
+if RESULTS.exists():
+    app.mount("/results", StaticFiles(directory=RESULTS), name="results")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    ap = argparse.ArgumentParser(description="Interchange route planner website")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--open", action="store_true", help="open the website in your browser")
+    a = ap.parse_args()
+    loaded = service.get_city()                     # load the city once, up front
+    print(f"Loaded the {len(loaded.net.stops)}-stop synthetic city.")
+    print(f"Open http://{a.host}:{a.port}   (Ctrl+C to stop)")
+    if a.open:
+        threading.Timer(1.0, lambda: webbrowser.open(f"http://{a.host}:{a.port}")).start()
+    uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
+
+
+#==============================================================================
+# SOURCE FILE: generate_city.py
+#==============================================================================
+
+"""
+generate_city.py -- build the SYNTHETIC fictional city dataset.
+
+    python generate_city.py --seed 42 --stops 80 --out data/synthetic_city
+
+Everything is derived from one seeded random.Random, so the same
+(seed, stops) always gives byte-identical files (checked by checksums in
+metadata.json). The city is fictional: plain x/y kilometres, no real map.
+
+What gets built (in this order):
+  1. Metro lines   - straight corridors across the city; where two lines cross,
+                     they share one interchange station.
+  2. Bus routes    - radial, crosstown, feeder (from a metro station) and ring (loop)
+                     routes. New bus stops that land within MERGE_R of an existing stop
+                     are merged into it, which creates natural transfer points.
+  3. Walk links    - between stops closer than WALK_LINK_R (each stop keeps its 4 nearest).
+  4. Connectivity  - if the network fell into separate pieces, bridge them with the
+                     shortest possible walk link (and record it in metadata.json).
+Every ride time is derived from distance and a mode speed, and every speed is
+below the declared v_max, so the A* heuristic is admissible by construction
+(validate.py checks this independently instead of trusting it).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+
+from network import DEFAULT_CONFIG, Route, Stop, dist_km, write_dataset
+
+GEN_VERSION = "1.0"
+
+# ---- generator parameters (all recorded in metadata.json) -------------------
+MARGIN = 0.4            # km kept free at the city edge for lines/routes
+METRO_SPACING = 1.25    # km between metro stations (+-15%)
+METRO_CRUISE_KMH = 36.0
+METRO_DWELL_MIN = 0.5
+BUS_SPACING = (0.55, 0.85)
+BUS_SPEED_KMH = (14.0, 22.0)
+BUS_CONGESTION = (1.0, 1.25)   # per-segment slowdown multiplier
+BUS_DWELL_MIN = 0.3
+MERGE_R = 0.30          # km: bus point this close to an existing stop reuses that stop
+WALK_LINK_R = 0.50      # km
+WALK_LINK_K = 4         # keep at most this many nearest links per stop
+WALK_DETOUR = (1.1, 1.3)
+REPAIR_MAX_KM = 0.8     # longest walk link the connectivity repair may add
+SPEED_BOUNDS_KMH = {"metro": (15.0, 40.0), "bus": (5.0, 30.0)}   # used by validate.py
+
+NAME_A = ["Alder", "Brook", "Cedar", "Dunmore", "Elm", "Fairview", "Garnet", "Harbor", "Ivy", "Juniper",
+          "Kestrel", "Linden", "Maple", "Northgate", "Oakley", "Pinewood", "Quarry", "Ridge", "Sunhill",
+          "Thorne", "Upland", "Vale", "Willow", "Yarrow", "Zephyr"]
+NAME_B = ["Cross", "Square", "Green", "Market", "Park", "Gate", "Court", "Hill", "Road", "Bridge", "Lane",
+          "Yard", "Row"]
+
+
+class CityBuilder:
+    def __init__(self, rng, size):
+        self.rng = rng
+        self.size = size
+        self.stops: list[Stop] = []
+        self._names = set()
+
+    def _name(self, suffix):
+        for _ in range(50):
+            n = f"{self.rng.choice(NAME_A)} {self.rng.choice(NAME_B)}{suffix}"
+            if n not in self._names:
+                self._names.add(n)
+                return n
+        n = f"{self.rng.choice(NAME_A)} {self.rng.choice(NAME_B)} {len(self.stops) + 1}{suffix}"
+        self._names.add(n)
+        return n
+
+    def nearest(self, p, within):
+        best, best_d = None, within
+        for i, s in enumerate(self.stops):
+            d = dist_km(s.pos, p)
+            if d <= best_d:
+                best, best_d = i, d
+        return best
+
+    def add_stop(self, p, kind):
+        lo, hi = 0.2, self.size - 0.2
+        x, y = round(min(max(p[0], lo), hi), 3), round(min(max(p[1], lo), hi), 3)
+        idx = len(self.stops)
+        self.stops.append(Stop(f"S{idx + 1:03d}", self._name(" Station" if kind == "metro" else ""), x, y))
+        return idx
+
+    def get_or_make(self, p, kind, merge_r):
+        idx = self.nearest(p, merge_r)
+        return idx if idx is not None else self.add_stop(p, kind)
+
+    def d(self, i, j):
+        return dist_km(self.stops[i].pos, self.stops[j].pos)
+
+
+def clip_range(p0, d, lo, hi):
+    """Range of t for which p0 + t*d stays inside the square [lo,hi]^2."""
+    tmin, tmax = -math.inf, math.inf
+    for k in (0, 1):
+        if abs(d[k]) < 1e-12:
+            if not lo <= p0[k] <= hi:
+                return None
+            continue
+        t1, t2 = (lo - p0[k]) / d[k], (hi - p0[k]) / d[k]
+        tmin, tmax = max(tmin, min(t1, t2)), min(tmax, max(t1, t2))
+    return (tmin, tmax) if tmin < tmax else None
+
+
+def make_directions(base_id, base_name, mode, headway, idx_list, loop, segs, builder):
+    """Create the two directed Route objects (out / in) from one stop sequence."""
+    n = len(idx_list)
+    sid = lambda k: builder.stops[k].id
+    if loop:
+        out_stops = [sid(idx_list[k]) for k in range(n)]
+        out_ride = [segs[n - 1]] + segs[: n - 1]
+        in_stops = [sid(idx_list[(-k) % n]) for k in range(n)]
+        in_ride = [segs[(-k) % n] for k in range(n)]
+    else:
+        out_stops = [sid(k) for k in idx_list]
+        out_ride = [0.0] + segs
+        in_stops = list(reversed(out_stops))
+        in_ride = [0.0] + list(reversed(segs))
+    return [
+        Route(f"{base_id}_out", f"{base_name} (out)", mode, headway, loop, out_stops, out_ride),
+        Route(f"{base_id}_in", f"{base_name} (in)", mode, headway, loop, in_stops, in_ride),
+    ]
+
+
+def generate(seed: int, n_target: int):
+    rng = random.Random(seed)
+    size = round(12.0 * math.sqrt(n_target / 80.0), 2)
+    cx = cy = size / 2
+    b = CityBuilder(rng, size)
+    routes: list[Route] = []
+
+    # ------------------------------------------------------------------ metro
+    n_metro = 2 if n_target < 150 else 3 if n_target < 400 else 4
+    lines = []
+    for k in range(n_metro):
+        theta = math.pi * k / n_metro + rng.uniform(-0.25, 0.25) + 0.15
+        d = (math.cos(theta), math.sin(theta))
+        perp = (-d[1], d[0])
+        off = rng.uniform(-0.08, 0.08) * size
+        p0 = (cx + perp[0] * off, cy + perp[1] * off)
+        tmin, tmax = clip_range(p0, d, MARGIN, size - MARGIN)
+        ts, t = [], tmin + rng.uniform(0, 0.2 * METRO_SPACING)
+        while t <= tmax:
+            ts.append(t)
+            t += METRO_SPACING * rng.uniform(0.85, 1.15)
+        entries = [{"t": t, "lat": rng.uniform(-0.1, 0.1), "shared": None} for t in ts]
+        lines.append({"p0": p0, "d": d, "perp": perp, "entries": entries, "range": (tmin, tmax)})
+
+    # shared interchange station where two lines cross
+    for i in range(n_metro):
+        for j in range(i + 1, n_metro):
+            a, bb = lines[i], lines[j]
+            det = -a["d"][0] * bb["d"][1] + bb["d"][0] * a["d"][1]
+            if abs(det) < 1e-6:
+                continue
+            rx, ry = bb["p0"][0] - a["p0"][0], bb["p0"][1] - a["p0"][1]
+            ti = (rx * (-bb["d"][1]) - (-bb["d"][0]) * ry) / det
+            tj = (a["d"][0] * ry - a["d"][1] * rx) / det
+            pos = (a["p0"][0] + ti * a["d"][0], a["p0"][1] + ti * a["d"][1])
+            if not (MARGIN <= pos[0] <= size - MARGIN and MARGIN <= pos[1] <= size - MARGIN):
+                continue
+            for line, t in ((a, ti), (bb, tj)):
+                line["entries"] = [e for e in line["entries"] if abs(e["t"] - t) > 0.6]
+                line["entries"].append({"t": t, "lat": 0.0, "shared": pos})
+                line["entries"].sort(key=lambda e: e["t"])
+
+    metro_stop_idx = set()
+    for k, line in enumerate(lines):
+        idxs = []
+        for e in line["entries"]:
+            if e["shared"] is not None:
+                p = e["shared"]
+            else:
+                p = (line["p0"][0] + e["t"] * line["d"][0] + e["lat"] * line["perp"][0],
+                     line["p0"][1] + e["t"] * line["d"][1] + e["lat"] * line["perp"][1])
+            i = b.get_or_make(p, "metro", 0.05)
+            if not idxs or idxs[-1] != i:
+                idxs.append(i)
+        metro_stop_idx.update(idxs)
+        segs = [round(b.d(idxs[m], idxs[m + 1]) * 60.0 / METRO_CRUISE_KMH + METRO_DWELL_MIN, 2)
+                for m in range(len(idxs) - 1)]
+        routes += make_directions(f"M{k + 1}", f"Metro Line {k + 1}", "metro", float(rng.choice([4, 5, 6])),
+                                  idxs, False, segs, b)
+
+    # ------------------------------------------------------------------- bus
+    def chord_points(p0, d, perp, frac_lo, frac_hi):
+        tmin, tmax = clip_range(p0, d, MARGIN, size - MARGIN)
+        length = tmax - tmin
+        frac = rng.uniform(frac_lo, frac_hi)
+        start = tmin + rng.uniform(0, (1 - frac) * length)
+        end = start + frac * length
+        sp = rng.uniform(*BUS_SPACING)
+        pts, t = [], start
+        while t <= end:
+            lat = rng.uniform(-0.12, 0.12)
+            pts.append((p0[0] + t * d[0] + lat * perp[0], p0[1] + t * d[1] + lat * perp[1]))
+            t += sp * rng.uniform(0.9, 1.1)
+        return pts
+
+    def make_points(kind):
+        if kind in ("radial", "crosstown"):
+            theta = rng.uniform(0, math.pi)
+            d = (math.cos(theta), math.sin(theta))
+            perp = (-d[1], d[0])
+            off = rng.uniform(-0.12, 0.12) * size if kind == "radial" else rng.choice([-1, 1]) * rng.uniform(0.2, 0.38) * size
+            p0 = (cx + perp[0] * off, cy + perp[1] * off)
+            return chord_points(p0, d, perp, 0.5, 0.75), False
+        if kind == "feeder":
+            station = b.stops[rng.choice(sorted(metro_stop_idx))]
+            for _ in range(20):
+                theta = rng.uniform(0, 2 * math.pi)
+                d = (math.cos(theta), math.sin(theta))
+                length = rng.uniform(0.22, 0.34) * size
+                end = (station.x + d[0] * length, station.y + d[1] * length)
+                if MARGIN <= end[0] <= size - MARGIN and MARGIN <= end[1] <= size - MARGIN:
+                    break
+            sp = rng.uniform(*BUS_SPACING)
+            n = max(3, int(length / sp))
+            return [(station.x + d[0] * length * k / n, station.y + d[1] * length * k / n) for k in range(n + 1)], False
+        # ring
+        r = rng.uniform(0.16, 0.24) * size
+        sp = rng.uniform(0.95, 1.15)
+        n = max(6, int(2 * math.pi * r / sp))
+        a0 = rng.uniform(0, 2 * math.pi)
+        return [(cx + r * math.cos(a0 + 2 * math.pi * k / n) + rng.uniform(-0.1, 0.1),
+                 cy + r * math.sin(a0 + 2 * math.pi * k / n) + rng.uniform(-0.1, 0.1)) for k in range(n)], True
+
+    kinds_cycle = ["radial", "crosstown", "feeder", "ring"]
+    ring_budget = max(1, n_target // 120)
+    bus_no, attempt = 0, 0
+    while len(b.stops) < n_target and attempt < 200:
+        kind = kinds_cycle[attempt % len(kinds_cycle)]
+        attempt += 1
+        if kind == "ring":
+            if ring_budget <= 0:
+                continue
+        pts, loop = make_points(kind)
+        chosen, seen_old = [], set()
+        for p in pts:
+            i = b.nearest(p, MERGE_R)
+            if i is None:
+                chosen.append(("new", p))
+            elif i not in seen_old and not (chosen and chosen[-1] == ("old", i)):
+                seen_old.add(i)
+                chosen.append(("old", i))
+        if loop and len(chosen) > 1 and chosen[0][0] == "old" and chosen[0] == chosen[-1]:
+            chosen.pop()
+        if len(chosen) < (4 if loop else 3):
+            continue
+        if sum(1 for c in chosen if c[0] == "new") < 2:
+            continue                                  # adds nothing new to the network
+        if len(b.stops) + sum(1 for c in chosen if c[0] == "new") > n_target + 4 and attempt < 120:
+            continue                                  # would overshoot the target; try another route shape
+        if kind == "ring":
+            ring_budget -= 1
+        idxs = [c[1] if c[0] == "old" else b.add_stop(c[1], "bus") for c in chosen]
+        v = rng.uniform(*BUS_SPEED_KMH)
+        n = len(idxs)
+        m = n if loop else n - 1
+        segs = [round(b.d(idxs[k], idxs[(k + 1) % n]) * 60.0 / v * rng.uniform(*BUS_CONGESTION) + BUS_DWELL_MIN, 2)
+                for k in range(m)]
+        headway = float(rng.choice({"radial": [8, 10, 12], "crosstown": [10, 12, 15],
+                                    "feeder": [10, 12, 15, 20], "ring": [12, 15]}[kind]))
+        bus_no += 1
+        routes += make_directions(f"B{bus_no}", f"Bus {bus_no} {kind}", "bus", headway, idxs, loop, segs, b)
+
+    # ------------------------------------------------------------- walk links
+    n_st = len(b.stops)
+    near = {i: [] for i in range(n_st)}
+    for i in range(n_st):
+        for j in range(i + 1, n_st):
+            d = b.d(i, j)
+            if d <= WALK_LINK_R:
+                near[i].append((d, j))
+                near[j].append((d, i))
+    keep = set()
+    for i in range(n_st):
+        for d, j in sorted(near[i])[:WALK_LINK_K]:
+            keep.add((min(i, j), max(i, j)))
+    links = []
+    for i, j in sorted(keep):
+        d = b.d(i, j)
+        det = round(rng.uniform(*WALK_DETOUR), 2)
+        links.append((b.stops[i].id, b.stops[j].id, d, round(d * det * 60.0 / DEFAULT_CONFIG["walk_speed_kmh"], 2)))
+
+    # ------------------------------------------------------------ connectivity
+    id_to_idx = {s.id: i for i, s in enumerate(b.stops)}
+    parent = list(range(n_st))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x, y):
+        parent[find(x)] = find(y)
+
+    for r in routes:
+        for k in range(len(r.stops) - 1):
+            union(id_to_idx[r.stops[k]], id_to_idx[r.stops[k + 1]])
+    for a, c, _, _ in links:
+        union(id_to_idx[a], id_to_idx[c])
+    repairs = []
+    while len({find(i) for i in range(n_st)}) > 1:
+        best = None
+        for i in range(n_st):
+            for j in range(i + 1, n_st):
+                if find(i) != find(j):
+                    d = b.d(i, j)
+                    if best is None or d < best[0]:
+                        best = (d, i, j)
+        d, i, j = best
+        if d > REPAIR_MAX_KM:
+            raise RuntimeError(f"seed {seed} leaves the network disconnected (gap {d:.2f} km); try another seed")
+        det = round(rng.uniform(*WALK_DETOUR), 2)
+        links.append((b.stops[i].id, b.stops[j].id, d, round(d * det * 60.0 / DEFAULT_CONFIG["walk_speed_kmh"], 2)))
+        repairs.append([b.stops[i].id, b.stops[j].id])
+        union(i, j)
+
+    params = {
+        "city_size_km": size, "margin_km": MARGIN, "metro_lines": n_metro, "metro_spacing_km": METRO_SPACING,
+        "metro_cruise_kmh": METRO_CRUISE_KMH, "metro_dwell_min": METRO_DWELL_MIN,
+        "bus_spacing_km": list(BUS_SPACING), "bus_speed_kmh": list(BUS_SPEED_KMH),
+        "bus_congestion": list(BUS_CONGESTION), "bus_dwell_min": BUS_DWELL_MIN, "merge_radius_km": MERGE_R,
+        "walk_link_radius_km": WALK_LINK_R, "walk_link_k": WALK_LINK_K, "walk_detour": list(WALK_DETOUR),
+        "speed_bounds_kmh": SPEED_BOUNDS_KMH, "repair_max_km": REPAIR_MAX_KM,
+    }
+    return b.stops, routes, links, params, repairs
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+
+def write_card(path, meta):
+    c = meta["counts"]
+    text = f"""# Dataset card: {meta['name']}
+
+> **SYNTHETIC DATA.** This is a fictional city generated by `generate_city.py`
+> (seed {meta['seed']}). It does not describe any real place, operator or timetable.
+> Never present it as real transit data.
+
+| | |
+|---|---|
+| Stops | {c['stops']} ({c['metro_stops']} served by metro) |
+| Routes (directed) | {c['routes']} ({c['metro_routes']} metro, {c['bus_routes']} bus) |
+| Walk links | {c['walk_links']} (connectivity repairs: {len(meta['connectivity_repairs'])}) |
+| City size | {meta['parameters']['city_size_km']} km x {meta['parameters']['city_size_km']} km, plain x/y coordinates |
+
+## Files
+- `stops.csv`        `stop_id, name, x_km, y_km`
+- `routes.csv`       `route_id, name, mode, headway_min, loop` (one row per *direction*)
+- `route_stops.csv`  `route_id, seq, stop_id, ride_min_from_prev` (for loop routes, seq 0 holds the closing segment time)
+- `walk_links.csv`   `stop_a, stop_b, distance_km, walk_min` (undirected)
+- `config.json`      cost model + physics (transfer penalty, wait factor, walk speed, v_max ...)
+- `metadata.json`    seed, generator version, parameters, SHA-256 checksums
+
+## How times were made up (the modelling assumptions)
+- Metro: ride = distance / {METRO_CRUISE_KMH:g} km/h + {METRO_DWELL_MIN} min dwell.
+- Bus: ride = distance / (route speed {BUS_SPEED_KMH[0]:g}-{BUS_SPEED_KMH[1]:g} km/h) x congestion {BUS_CONGESTION[0]}-{BUS_CONGESTION[1]} + {BUS_DWELL_MIN} min dwell.
+- Walking: distance x detour {WALK_DETOUR[0]}-{WALK_DETOUR[1]} / {DEFAULT_CONFIG['walk_speed_kmh']} km/h.
+- Service is frequency-based (headway only, no timetable); expected wait = headway / 2.
+- Declared fastest speed anywhere (heuristic constant): v_max = {DEFAULT_CONFIG['v_max_kmh']:g} km/h.
+
+Regenerate with: `python generate_city.py --seed {meta['seed']} --stops {meta['target_stops']}`
+and compare the checksums in `metadata.json`.
+"""
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def build(seed, n_target, out):
+    stops, routes, links, params, repairs = generate(seed, n_target)
+    write_dataset(out, stops, routes, links, dict(DEFAULT_CONFIG))
+    metro_ids = {sid for r in routes if r.mode == "metro" for sid in r.stops}
+    meta = {
+        "name": f"synthetic_city_seed{seed}_n{n_target}",
+        "SYNTHETIC": True,
+        "notice": "Fictional city generated by generate_city.py. Not real transit data.",
+        "generator_version": GEN_VERSION, "seed": seed, "target_stops": n_target,
+        "counts": {"stops": len(stops), "metro_stops": len(metro_ids), "routes": len(routes),
+                   "metro_routes": sum(r.mode == "metro" for r in routes),
+                   "bus_routes": sum(r.mode == "bus" for r in routes), "walk_links": len(links)},
+        "parameters": params, "connectivity_repairs": repairs,
+    }
+    write_card(os.path.join(out, "DATASET_CARD.md"), meta)
+    meta["checksums_sha256"] = {f: sha256(os.path.join(out, f)) for f in
+                                ["stops.csv", "routes.csv", "route_stops.csv", "walk_links.csv", "config.json",
+                                 "DATASET_CARD.md"]}
+    with open(os.path.join(out, "metadata.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(meta, f, indent=2, sort_keys=True)
+        f.write("\n")
+    return meta
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--stops", type=int, default=80, help="target number of stops (approximate)")
+    ap.add_argument("--out", default="data/synthetic_city")
+    a = ap.parse_args()
+    m = build(a.seed, a.stops, a.out)
+    c = m["counts"]
+    print(f"wrote {a.out}: {c['stops']} stops ({c['metro_stops']} metro), {c['routes']} directed routes "
+          f"({c['metro_routes']} metro / {c['bus_routes']} bus), {c['walk_links']} walk links, "
+          f"{len(m['connectivity_repairs'])} connectivity repairs")
+
+
+#==============================================================================
+# SOURCE FILE: plot_city.py
+#==============================================================================
+
+"""
+plot_city.py -- draw a dataset as an interactive Plotly map (plain x/y km, no tiles).
+
+    python plot_city.py [dataset_dir] [out.html]
+
+Hover a stop to see its id, name and which routes serve it. Click legend entries
+to hide/show routes. Interchanges (stops served by 2+ lines) are drawn larger.
+The title carries the SYNTHETIC label so a screenshot can never pass as real data.
+"""
+import sys
+from collections import defaultdict
+
+import plotly.graph_objects as go
+
+from network import read_raw
+
+METRO_COLORS = ["#d62728", "#1f77b4", "#2ca02c", "#9467bd"]
+BUS_COLORS = ["#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf", "#ff7f0e", "#393b79", "#637939",
+              "#843c39", "#7b4173", "#3182bd", "#e6550d"]
+
+
+def main(path="data/synthetic_city", out="city_map.html"):
+    raw = read_raw(path)
+    pos = {s["id"]: (s["x"], s["y"]) for s in raw["stops"]}
+    names = {s["id"]: s["name"] for s in raw["stops"]}
+    serve = defaultdict(set)
+    fig = go.Figure()
+
+    metro_i = bus_i = 0
+    for r in raw["routes"]:
+        base = r["id"].rsplit("_", 1)[0]
+        serve_name = r["name"].rsplit(" (", 1)[0] if r["id"].endswith("_out") else None
+        for s in r["stops"]:
+            serve[s].add(base)
+        if not r["id"].endswith("_out"):
+            continue
+        if r["mode"] == "metro":
+            color, width = METRO_COLORS[metro_i % len(METRO_COLORS)], 5
+            metro_i += 1
+        else:
+            color, width = BUS_COLORS[bus_i % len(BUS_COLORS)], 2.5
+            bus_i += 1
+        seq = r["stops"] + ([r["stops"][0]] if r["loop"] else [])
+        fig.add_trace(go.Scatter(
+            x=[pos[s][0] for s in seq], y=[pos[s][1] for s in seq], mode="lines",
+            line=dict(color=color, width=width, dash="solid" if r["mode"] == "metro" else "dot"),
+            name=f"{serve_name} (every {r['headway']:g} min)", hoverinfo="name", opacity=0.85))
+
+    for w in raw["walk_links"]:
+        fig.add_trace(go.Scatter(x=[pos[w["a"]][0], pos[w["b"]][0]], y=[pos[w["a"]][1], pos[w["b"]][1]],
+                                 mode="lines", line=dict(color="black", width=3), showlegend=False,
+                                 hoverinfo="text", text=f"walk {w['a']}-{w['b']}: {w['walk_min']} min"))
+
+    ids = list(pos)
+    fig.add_trace(go.Scatter(
+        x=[pos[s][0] for s in ids], y=[pos[s][1] for s in ids], mode="markers",
+        marker=dict(size=[13 if len(serve[s]) > 1 else 7 for s in ids],
+                    color=["white" if len(serve[s]) > 1 else "#333" for s in ids],
+                    line=dict(color="#111", width=1.5)),
+        text=[f"<b>{s}</b> {names[s]}<br>routes: {', '.join(sorted(serve[s]))}" for s in ids],
+        hoverinfo="text", name="stops (large = interchange)"))
+
+    meta = raw["metadata"]
+    fig.update_layout(
+        title=f"SYNTHETIC fictional city (seed {meta.get('seed')}) - not real transit data",
+        xaxis=dict(title="x (km)", scaleanchor="y", scaleratio=1), yaxis=dict(title="y (km)"),
+        plot_bgcolor="#fafafa", height=820, legend=dict(font=dict(size=11)))
+    fig.write_html(out, include_plotlyjs="cdn")
+    print(f"wrote {out}")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:3])
+
+
+#==============================================================================
+# SOURCE FILE: validate.py
+#==============================================================================
+
+"""
+validate.py -- check that a dataset (or the hand-built test networks) is internally
+consistent and that the A* heuristic is genuinely valid.
+
+    python validate.py                      # city dataset + all test networks
+    python validate.py --dataset data/synthetic_city
+    python validate.py --tests data/tests
+    python validate.py --negative-control   # prove the heuristic check CAN fail
+
+Checks
+  1. Schema        ids unique, references valid, sequences contiguous, in/out routes paired
+  2. Physics       every ride/walk edge slower than the declared v_max; per-mode speed bounds
+  3. Connectivity  every stop can reach every other stop (rides + walking)
+  4. Heuristic     consistency on EVERY edge; admissibility against the exact remaining cost
+  5. Graph check   Dijkstra over the graph agrees with an exhaustive journey enumeration
+  6. Checksums     files still match what the generator wrote (warning only)
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import math
+import os
+import random
+import statistics
+import sys
+from collections import defaultdict, deque
+
+from network import Network, TransitGraph, dist_km, read_raw, DEST, ORIGIN
+from oracle import brute_force, graph_dijkstra, reverse_distances
+
+TOL = 1e-9
+
+
+class Report:
+    def __init__(self):
+        self.fails = 0
+        self.warns = 0
+
+    def line(self, status, name, detail=""):
+        if status == "FAIL":
+            self.fails += 1
+        if status == "WARN":
+            self.warns += 1
+        print(f"  [{status}] {name}" + (f" -- {detail}" if detail else ""))
+
+    def check(self, name, errors, ok_detail="", warn=False):
+        if errors:
+            self.line("WARN" if warn else "FAIL", name, f"{len(errors)} problem(s)")
+            for e in errors[:8]:
+                print(f"         - {e}")
+            if len(errors) > 8:
+                print(f"         ... and {len(errors) - 8} more")
+        else:
+            self.line("PASS", name, ok_detail)
+
+
+# ----------------------------------------------------------------------------
+# 1. schema
+# ----------------------------------------------------------------------------
+def schema_errors(raw, dataset=True):
+    errs, warns = [], []
+    stops = raw["stops"]
+    ids = [s["id"] for s in stops]
+    if len(set(ids)) != len(ids):
+        errs.append("duplicate stop ids")
+    for s in stops:
+        if not s["id"] or not math.isfinite(s["x"]) or not math.isfinite(s["y"]):
+            errs.append(f"bad stop row {s}")
+    idset = set(ids)
+
+    if dataset:
+        size = raw.get("metadata", {}).get("parameters", {}).get("city_size_km")
+        if size:
+            for s in stops:
+                if not (0 <= s["x"] <= size and 0 <= s["y"] <= size):
+                    errs.append(f"stop {s['id']} outside the {size} km city")
+        pts = [(s["x"], s["y"], s["id"]) for s in stops]
+        closest = min((dist_km(a[:2], b[:2]), a[2], b[2]) for i, a in enumerate(pts) for b in pts[i + 1:])
+        if closest[0] < 0.05:
+            errs.append(f"stops {closest[1]} and {closest[2]} are only {closest[0] * 1000:.0f} m apart")
+
+    rids = [r["id"] for r in raw["routes"]]
+    if len(set(rids)) != len(rids):
+        errs.append("duplicate route ids")
+    served = set()
+    by_id = {r["id"]: r for r in raw["routes"]}
+    for r in raw["routes"]:
+        n = len(r["stops"])
+        rid = r["id"]
+        if r["mode"] not in ("bus", "metro"):
+            errs.append(f"{rid}: unknown mode {r['mode']!r}")
+        if not r["headway"] > 0:
+            errs.append(f"{rid}: headway must be > 0")
+        if n < (3 if r["loop"] else 2):
+            errs.append(f"{rid}: too few stops ({n})")
+        if len(r["ride"]) != n:
+            errs.append(f"{rid}: {len(r['ride'])} ride times for {n} stops")
+            continue
+        if "seqs" in r and r["seqs"] != list(range(n)):
+            errs.append(f"{rid}: seq numbers are not 0..{n - 1}")
+        for sid in r["stops"]:
+            if sid not in idset:
+                errs.append(f"{rid}: unknown stop {sid}")
+        served.update(r["stops"])
+        for i in range(n):
+            if r["stops"][i] == r["stops"][(i + 1) % n] and (r["loop"] or i + 1 < n):
+                errs.append(f"{rid}: same stop twice in a row at position {i}")
+        if not r["loop"] and len(set(r["stops"])) != n:
+            errs.append(f"{rid}: visits a stop twice")
+        if r["loop"]:
+            if any(not t > 0 for t in r["ride"]):
+                errs.append(f"{rid}: loop ride times must all be > 0")
+        else:
+            if r["ride"][0] != 0 or any(not t > 0 for t in r["ride"][1:]):
+                errs.append(f"{rid}: ride[0] must be 0 and the rest > 0")
+
+    if dataset:
+        for rid, r in by_id.items():
+            if not rid.endswith("_out"):
+                continue
+            other = by_id.get(rid[:-4] + "_in")
+            if other is None:
+                errs.append(f"{rid}: missing opposite direction")
+                continue
+            n = len(r["stops"])
+            expect = [r["stops"][(-k) % n] for k in range(n)] if r["loop"] else list(reversed(r["stops"]))
+            if other["stops"] != expect:
+                errs.append(f"{rid}: opposite direction does not visit the same stops in reverse")
+            if other["headway"] != r["headway"] or other["mode"] != r["mode"]:
+                errs.append(f"{rid}: opposite direction differs in headway/mode")
+            if abs(sum(r["ride"]) - sum(other["ride"])) > 0.011:
+                errs.append(f"{rid}: total ride time differs between directions")
+        for sid in ids:
+            if sid not in served:
+                errs.append(f"stop {sid} is served by no route")
+    else:
+        for sid in ids:
+            if sid not in served:
+                warns.append(f"stop {sid} is served by no route")
+
+    seen = set()
+    for w in raw["walk_links"]:
+        key = frozenset((w["a"], w["b"]))
+        if w["a"] not in idset or w["b"] not in idset:
+            errs.append(f"walk link {w['a']}-{w['b']}: unknown stop")
+        elif w["a"] == w["b"]:
+            errs.append(f"walk link {w['a']}: self link")
+        if key in seen:
+            errs.append(f"walk link {w['a']}-{w['b']}: duplicate")
+        seen.add(key)
+        if not w["walk_min"] > 0:
+            errs.append(f"walk link {w['a']}-{w['b']}: walk_min must be > 0")
+    return errs
+
+
+# ----------------------------------------------------------------------------
+# 2. physics
+# ----------------------------------------------------------------------------
+def physics(raw, dataset=True):
+    cfg = {**__import__("network").DEFAULT_CONFIG, **raw.get("config", {})}
+    vmax = cfg["v_max_kmh"]
+    pos = {s["id"]: (s["x"], s["y"]) for s in raw["stops"]}
+    bounds = raw.get("metadata", {}).get("parameters", {}).get("speed_bounds_kmh", {}) if dataset else {}
+    errs = []
+    speeds = defaultdict(list)
+    for r in raw["routes"]:
+        n = len(r["stops"])
+        for i in range(n):
+            if i == 0 and not r["loop"]:
+                continue
+            a, b = r["stops"][(i - 1) % n], r["stops"][i]
+            d = dist_km(pos[a], pos[b])
+            if r["ride"][i] <= 0:
+                continue
+            v = d / (r["ride"][i] / 60.0)
+            speeds[r["mode"]].append(v)
+            if v > vmax * (1 + TOL):
+                errs.append(f"{r['id']} {a}->{b}: {v:.1f} km/h exceeds v_max {vmax:g}")
+            if r["mode"] in bounds and not bounds[r["mode"]][0] <= v <= bounds[r["mode"]][1]:
+                errs.append(f"{r['id']} {a}->{b}: {v:.1f} km/h outside {r['mode']} bounds {bounds[r['mode']]}")
+            if dataset and d < 0.2:
+                errs.append(f"{r['id']} {a}->{b}: segment only {d * 1000:.0f} m long")
+    walk_speeds = []
+    for w in raw["walk_links"]:
+        d = dist_km(pos[w["a"]], pos[w["b"]])
+        v = d / (w["walk_min"] / 60.0)
+        walk_speeds.append(v)
+        if v > cfg["walk_speed_kmh"] * 1.01:
+            errs.append(f"walk {w['a']}-{w['b']}: implied {v:.2f} km/h faster than walking speed")
+        if v > vmax:
+            errs.append(f"walk {w['a']}-{w['b']}: exceeds v_max")
+        if dataset:
+            if v < cfg["walk_speed_kmh"] / 1.5:
+                errs.append(f"walk {w['a']}-{w['b']}: detour factor above 1.5")
+            if abs(d - w["distance_km"]) > 0.002:
+                errs.append(f"walk {w['a']}-{w['b']}: distance_km {w['distance_km']} != coordinates {d:.3f}")
+            if d > 0.8:
+                errs.append(f"walk {w['a']}-{w['b']}: link longer than 800 m")
+    if cfg["walk_speed_kmh"] >= vmax:
+        errs.append("walking speed must be below v_max")
+    info = {m: (min(v), max(v)) for m, v in speeds.items()}
+    if walk_speeds:
+        info["walk"] = (min(walk_speeds), max(walk_speeds))
+    return errs, info
+
+
+# ----------------------------------------------------------------------------
+# 3. connectivity
+# ----------------------------------------------------------------------------
+def connectivity_errors(raw):
+    ids = [s["id"] for s in raw["stops"]]
+    fwd, bwd = defaultdict(set), defaultdict(set)
+    for r in raw["routes"]:
+        n = len(r["stops"])
+        for i in range(n if r["loop"] else n - 1):
+            a, b = r["stops"][i], r["stops"][(i + 1) % n]
+            fwd[a].add(b)
+            bwd[b].add(a)
+    for w in raw["walk_links"]:
+        for a, b in ((w["a"], w["b"]), (w["b"], w["a"])):
+            fwd[a].add(b)
+            bwd[b].add(a)
+
+    def reach(adj, start):
+        seen, dq = {start}, deque([start])
+        while dq:
+            u = dq.popleft()
+            for v in adj[u]:
+                if v not in seen:
+                    seen.add(v)
+                    dq.append(v)
+        return seen
+
+    errs = []
+    f, b = reach(fwd, ids[0]), reach(bwd, ids[0])
+    for sid in ids:
+        if sid not in f:
+            errs.append(f"{sid} cannot be reached from {ids[0]}")
+        if sid not in b:
+            errs.append(f"{sid} cannot reach {ids[0]}")
+    return errs
+
+
+# ----------------------------------------------------------------------------
+# 4. heuristic checks (consistency on all edges + admissibility vs exact h*)
+# ----------------------------------------------------------------------------
+def sample_queries(net, n, seed):
+    rng = random.Random(seed)
+    xs = [s.x for s in net.stops.values()]
+    ys = [s.y for s in net.stops.values()]
+    lo_x, hi_x, lo_y, hi_y = min(xs) - 0.5, max(xs) + 0.5, min(ys) - 0.5, max(ys) + 0.5
+    stops = list(net.stops.values())
+
+    def point():
+        if rng.random() < 0.5:
+            return (rng.uniform(lo_x, hi_x), rng.uniform(lo_y, hi_y))
+        return rng.choice(stops).pos
+
+    return [net.query(point(), point(), rng.choice([0, 5, 15])) for _ in range(n)]
+
+
+def heuristic_checks(net, n_queries=25, seed=0, vmax_kmh=None):
+    graph = TransitGraph(net)
+    if vmax_kmh is not None:
+        graph.v_max = vmax_kmh / 60.0
+    cons_viol, adm_viol, edges_checked, nodes_checked = [], [], 0, 0
+    ratios = []
+    for q in sample_queries(net, n_queries, seed):
+        nodes = list(graph.all_nodes())
+        h = {u: graph.heuristic(u, q) for u in nodes}
+        for u in nodes:
+            for v, w, kind in graph.neighbors(u, q):
+                edges_checked += 1
+                if h[u] > w + h[v] + TOL:
+                    cons_viol.append(f"edge {u}->{v} ({kind}): h(u)={h[u]:.3f} > w+h(v)={w + h[v]:.3f}")
+        hstar = reverse_distances(graph, q)
+        for u in nodes:
+            nodes_checked += 1
+            if u in hstar:
+                if h[u] > hstar[u] + TOL:
+                    adm_viol.append(f"node {u}: h={h[u]:.3f} > true remaining cost {hstar[u]:.3f}")
+                elif u[0] in ("R", "A") and hstar[u] > 0:
+                    ratios.append(h[u] / hstar[u])
+    return {"consistency": cons_viol, "admissibility": adm_viol, "edges": edges_checked,
+            "nodes": nodes_checked, "ratios": ratios, "queries": n_queries}
+
+
+def report_heuristic(rep, res, label=""):
+    rep.check(f"heuristic consistent on every edge{label}", res["consistency"],
+              f"{res['edges']:,} edges over {res['queries']} random queries")
+    rep.check(f"heuristic admissible (h <= true remaining cost){label}", res["admissibility"],
+              f"{res['nodes']:,} node checks against exact reverse Dijkstra")
+    if res["ratios"]:
+        r = res["ratios"]
+        rep.line("INFO", f"heuristic tightness h/h*{label}",
+                 f"mean {statistics.mean(r):.2f}, median {statistics.median(r):.2f}, min {min(r):.2f} "
+                 f"(1.0 = perfect, lower = looser = A* helps less)")
+
+
+# ----------------------------------------------------------------------------
+# 5. graph vs exhaustive journey enumeration
+# ----------------------------------------------------------------------------
+def graph_cross_check(net, pairs=40, seed=1, max_rides=3, max_walks=2):
+    rng = random.Random(seed)
+    graph = TransitGraph(net)
+    ids = sorted(net.stops)
+    errs, matched, skipped = [], 0, 0
+    for k in range(pairs):
+        a, b = rng.sample(ids, 2)
+        p = (0, 5, 10)[k % 3]
+        q = net.query(net.stops[a].pos, net.stops[b].pos, p)
+        res = graph_dijkstra(graph, q)
+        if res is None:
+            errs.append(f"{a}->{b} (p={p}): graph says unreachable")
+            continue
+        bf = brute_force(net, q, max_rides=max_rides, max_walks=max_walks, bound=res["cost"] + 1e-6)
+        within = res["rides"] <= max_rides and res["max_walk_chain"] <= max_walks
+        if bf is None:
+            if within:
+                errs.append(f"{a}->{b} (p={p}): graph cost {res['cost']:.3f} but no real journey achieves it")
+            else:
+                skipped += 1
+        elif bf < res["cost"] - 1e-6:
+            errs.append(f"{a}->{b} (p={p}): a journey costing {bf:.3f} exists but Dijkstra found {res['cost']:.3f}")
+        else:
+            matched += 1
+    return errs, matched, skipped
+
+
+# ----------------------------------------------------------------------------
+# 6. checksums
+# ----------------------------------------------------------------------------
+def checksum_errors(path, meta):
+    errs = []
+    for f, want in meta.get("checksums_sha256", {}).items():
+        fp = os.path.join(path, f)
+        if not os.path.exists(fp):
+            errs.append(f"{f} is missing")
+            continue
+        with open(fp, "rb") as fh:
+            if hashlib.sha256(fh.read()).hexdigest() != want:
+                errs.append(f"{f} differs from what the generator wrote")
+    return errs
+
+
+# ----------------------------------------------------------------------------
+# drivers
+# ----------------------------------------------------------------------------
+def validate_dataset(rep, path, n_queries, pairs):
+    print(f"\n== Dataset: {path}")
+    raw = read_raw(path)
+    meta = raw["metadata"]
+    c = meta.get("counts", {})
+    rep.line("INFO", "synthetic label", f"SYNTHETIC={meta.get('SYNTHETIC')} seed={meta.get('seed')} "
+             f"({len(raw['stops'])} stops, {len(raw['routes'])} directed routes, {len(raw['walk_links'])} walk links)")
+    if meta.get("SYNTHETIC") is not True:
+        rep.line("FAIL", "metadata marks the data as synthetic")
+    rep.check("schema and references", schema_errors(raw, True))
+    errs, info = physics(raw, True)
+    rep.check("physical plausibility (speeds <= v_max, per-mode bounds)", errs,
+              "; ".join(f"{m} {lo:.1f}-{hi:.1f} km/h" for m, (lo, hi) in sorted(info.items())))
+    rep.check("every stop reaches every other stop", connectivity_errors(raw))
+    net = Network.from_dict(raw)
+    report_heuristic(rep, heuristic_checks(net, n_queries))
+    errs, matched, skipped = graph_cross_check(net, pairs)
+    rep.check("graph+Dijkstra agrees with exhaustive journey enumeration", errs,
+              f"{matched} pairs matched exactly, {skipped} skipped (optimum uses more legs than the enumeration limit)")
+    rep.check("files match generator checksums", checksum_errors(path, meta), warn=True)
+    return net
+
+
+def validate_tests(rep, test_dir, n_queries):
+    print(f"\n== Test networks: {test_dir}")
+    for fp in sorted(glob.glob(os.path.join(test_dir, "*.json"))):
+        with open(fp, encoding="utf-8") as f:
+            case = json.load(f)
+        raw = {**case["network"], "config": case.get("config", {})}
+        errs = schema_errors(raw, False)
+        e2, _ = physics(raw, False)
+        net = Network.from_dict(raw)
+        res = heuristic_checks(net, max(5, n_queries // 3))
+        problems = errs + e2 + res["consistency"] + res["admissibility"]
+        rep.check(case["name"], problems, "schema, physics, heuristic consistent + admissible")
+
+
+def negative_control(rep, net):
+    print("\n== Negative control (the check must be able to FAIL)")
+    res = heuristic_checks(net, 10, vmax_kmh=20.0)
+    bad = len(res["admissibility"]) + len(res["consistency"])
+    if bad > 0:
+        rep.line("PASS", "validator catches an inadmissible heuristic",
+                 f"with v_max forced to 20 km/h (below the metro's real speed) it flagged {bad} violations")
+    else:
+        rep.line("FAIL", "validator did NOT catch v_max=20 km/h -- the heuristic check is not trustworthy")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dataset", action="append", help="dataset folder (repeatable); default data/synthetic_city")
+    ap.add_argument("--tests", default="data/tests")
+    ap.add_argument("--no-tests", action="store_true")
+    ap.add_argument("--queries", type=int, default=25, help="random queries for heuristic checks")
+    ap.add_argument("--pairs", type=int, default=40, help="stop pairs for the graph cross-check")
+    ap.add_argument("--negative-control", action="store_true")
+    a = ap.parse_args()
+
+    rep = Report()
+    nets = []
+    for d in a.dataset or ["data/synthetic_city"]:
+        nets.append(validate_dataset(rep, d, a.queries, a.pairs))
+    if not a.no_tests and os.path.isdir(a.tests):
+        validate_tests(rep, a.tests, a.queries)
+    if a.negative_control:
+        negative_control(rep, nets[0])
+    print(f"\nSUMMARY: {rep.fails} failure(s), {rep.warns} warning(s)")
+    sys.exit(1 if rep.fails else 0)
+
+
+#==============================================================================
+# SOURCE FILE: experiments.py
+#==============================================================================
+
+"""
+experiments.py -- run every experiment and save the results as CSV files in results/.
+
+    python experiments.py            # full run (a few minutes)
+    python experiments.py --quick    # small smoke test, written to results_quick/
+
+Experiments (all on the SAME fixed random query sets, so they are comparable):
+  1. algorithms   A* vs Dijkstra on the 80 / 300 / 1000-stop cities: optimal cost (must be equal),
+                  expanded states, generated states, median runtime, by trip distance (short/medium/long)
+  2. penalty      transfer penalty sweep: how cost, transfers and the chosen route change with p,
+                  plus every trip in the 80-stop city whose route flips to fewer transfers as p grows
+  3. baseline     "shortest distance" route evaluated under the real cost model, vs the optimal route
+
+Built-in safety checks (the run ABORTS if any fails):
+  - A* cost == Dijkstra cost on every query
+  - ride + wait + walk + penalty == search cost, on every journey
+  - the distance-search cost equals the journey's measured distance (baseline is really shortest)
+  - the baseline is never faster than the optimum, and the optimum is never longer in km than it
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import gc
+import json
+import math
+import os
+import platform
+import random
+import statistics
+import sys
+import time
+from datetime import datetime, timezone
+
+from astar import astar, dijkstra, search, time_search
+from journey import breakdown
+from network import DEST, ORIGIN, Network, TransitGraph, dist_km
+from validate import heuristic_checks
+
+NETWORKS = [("city_80", "data/synthetic_city"), ("city_300", "data/city_300"), ("city_1000", "data/city_1000")]
+N_PAIRS = {"city_80": 300, "city_300": 300, "city_1000": 200}
+REPEATS = {"city_80": 15, "city_300": 7, "city_1000": 5}
+PENALTIES = [0, 2, 5, 8, 10, 15, 20, 30]
+DEFAULT_P = 5
+PAIR_SEED = 2026
+TOL = 1e-6
+BUCKETS = ["short", "medium", "long"]
+
+
+# ----------------------------------------------------------------------------
+# the shortest-distance baseline: same graph, but every edge costs its LENGTH in km
+# ----------------------------------------------------------------------------
+class DistanceGraph(TransitGraph):
+    """Same nodes and edges as TransitGraph, but cost = kilometres travelled (ride + walk).
+    No waiting, no speeds, no transfer penalty: this is what a 'shortest path' map would do."""
+
+    def _km(self, u, v, kind, q):
+        net = self.net
+        if kind in ("ride", "alight", "walk", "board"):
+            return dist_km(self.position(u, q), self.position(v, q))
+        if kind == "access":
+            route = net.routes[v[1]]
+            stop = net.stops[route.stops[(v[2] - 1) % len(route.stops)]]
+            return dist_km(q.origin, stop.pos) + dist_km(stop.pos, self.position(v, q))
+        if kind == "egress":
+            return dist_km(self.position(u, q), q.dest)
+        return dist_km(q.origin, q.dest)                 # "direct"
+
+    def neighbors(self, node, q):
+        for v, _, kind in super().neighbors(node, q):
+            yield v, self._km(node, v, kind, q), kind
+
+    def heuristic(self, node, q):                        # straight-line km: admissible for km
+        return 0.0 if node == DEST else dist_km(self.position(node, q), q.dest)
+
+
+# ----------------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------------
+def write_csv(path, rows, fields):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: (f"{r[k]:.4f}" if isinstance(r[k], float) else r[k]) for k in fields})
+
+
+def pctl(values, p):
+    values = sorted(values)
+    if not values:
+        return float("nan")
+    k = (len(values) - 1) * p / 100.0
+    lo, hi = math.floor(k), math.ceil(k)
+    return values[lo] + (values[hi] - values[lo]) * (k - lo)
+
+
+def sample_pairs(net, n, rng):
+    """n distinct ordered stop pairs, tagged short/medium/long by straight-line distance terciles."""
+    ids = sorted(net.stops)
+    seen, pairs = set(), []
+    while len(pairs) < n:
+        a, b = rng.sample(ids, 2)
+        if (a, b) not in seen:
+            seen.add((a, b))
+            pairs.append((a, b, dist_km(net.stops[a].pos, net.stops[b].pos)))
+    ds = sorted(p[2] for p in pairs)
+    t1, t2 = ds[len(ds) // 3], ds[2 * len(ds) // 3]
+    tagged = [(a, b, d, "short" if d <= t1 else "medium" if d <= t2 else "long") for a, b, d in pairs]
+    return tagged, (t1, t2)
+
+
+def make_query(net, a, b, p):
+    return net.query(net.stops[a].pos, net.stops[b].pos, p)
+
+
+def static_graph_size(net, graph):
+    far = net.query((1e6, 1e6), (2e6, 2e6), DEFAULT_P)    # no access/egress edges at that distance
+    nodes = list(graph.static_nodes())
+    edges = sum(1 for u in nodes for _ in graph.neighbors(u, far))
+    return len(nodes), edges
+
+
+def signature(res):
+    return hash(tuple(res.path))
+
+
+# ----------------------------------------------------------------------------
+# experiment 1: A* vs Dijkstra
+# ----------------------------------------------------------------------------
+def run_algorithms(name, net, graph, pairs, repeats, log):
+    rows = []
+    mismatches = 0
+    for k, (a, b, d, bucket) in enumerate(pairs):
+        q = make_query(net, a, b, DEFAULT_P)
+        gc.collect()
+        ra, ta = time_search(astar, graph, q, repeats)
+        rd, td = time_search(dijkstra, graph, q, repeats)
+        if not ra.found or not rd.found:
+            raise RuntimeError(f"{name}: {a}->{b} unreachable but dataset is connected")
+        if abs(ra.cost - rd.cost) > TOL:
+            mismatches += 1
+            raise AssertionError(f"{name}: A* {ra.cost} != Dijkstra {rd.cost} for {a}->{b}")
+        for algo, res, t in (("astar", ra, ta), ("dijkstra", rd, td)):
+            jn = breakdown(graph, q, res)                       # asserts parts sum to cost
+            rows.append({"network": name, "pair_id": k, "origin": a, "dest": b, "straight_km": d,
+                         "bucket": bucket, "penalty": DEFAULT_P, "algo": algo, "cost": res.cost,
+                         "transfers": res.transfers, "vehicle_stops": jn.vehicle_stops,
+                         "ride": jn.ride, "wait": jn.wait, "walk": jn.walk, "penalty_min": jn.penalty,
+                         "expanded": res.expanded, "generated": res.generated, "time_us": t})
+        if (k + 1) % 100 == 0:
+            log(f"    {name}: {k + 1}/{len(pairs)} pairs")
+    return rows, mismatches
+
+
+def summarize_algorithms(rows, net_info):
+    by_algo, comp = [], []
+    for name in net_info:
+        for bucket in ["all"] + BUCKETS:
+            sel = [r for r in rows if r["network"] == name and (bucket == "all" or r["bucket"] == bucket)]
+            if not sel:
+                continue
+            per = {}
+            for algo in ("astar", "dijkstra"):
+                rs = [r for r in sel if r["algo"] == algo]
+                per[algo] = rs
+                by_algo.append({
+                    "network": name, "stops": net_info[name]["stops"], "bucket": bucket, "algo": algo, "n": len(rs),
+                    "mean_cost": statistics.mean(r["cost"] for r in rs),
+                    "mean_transfers": statistics.mean(r["transfers"] for r in rs),
+                    "mean_expanded": statistics.mean(r["expanded"] for r in rs),
+                    "median_expanded": statistics.median(r["expanded"] for r in rs),
+                    "p90_expanded": pctl([r["expanded"] for r in rs], 90),
+                    "mean_generated": statistics.mean(r["generated"] for r in rs),
+                    "median_time_us": statistics.median(r["time_us"] for r in rs),
+                    "p90_time_us": pctl([r["time_us"] for r in rs], 90)})
+            ea = {r["pair_id"]: r for r in per["astar"]}
+            ed = {r["pair_id"]: r for r in per["dijkstra"]}
+            ratios = [ea[i]["expanded"] / ed[i]["expanded"] for i in ea]
+            tr = [ea[i]["time_us"] / ed[i]["time_us"] for i in ea]
+            comp.append({
+                "network": name, "stops": net_info[name]["stops"], "bucket": bucket, "n": len(ea),
+                "median_expanded_astar": statistics.median(r["expanded"] for r in per["astar"]),
+                "median_expanded_dijkstra": statistics.median(r["expanded"] for r in per["dijkstra"]),
+                "median_expanded_ratio": statistics.median(ratios),
+                "mean_expanded_ratio": statistics.mean(ratios),
+                "median_time_astar_us": statistics.median(r["time_us"] for r in per["astar"]),
+                "median_time_dijkstra_us": statistics.median(r["time_us"] for r in per["dijkstra"]),
+                "median_time_ratio": statistics.median(tr),
+                "pairs_astar_faster": sum(1 for x in tr if x < 1.0),
+                "cost_mismatches": sum(1 for i in ea if abs(ea[i]["cost"] - ed[i]["cost"]) > TOL)})
+    return by_algo, comp
+
+
+# ----------------------------------------------------------------------------
+# experiment 2: transfer penalty sweep (+ exhaustive flip search on the 80-stop city)
+# ----------------------------------------------------------------------------
+def run_penalty(name, net, graph, pairs, log):
+    pair_rows, base_sig = [], {}
+    for k, (a, b, d, bucket) in enumerate(pairs):
+        for p in PENALTIES:
+            q = make_query(net, a, b, p)
+            t0 = time.perf_counter()
+            res = astar(graph, q)
+            t = (time.perf_counter() - t0) * 1e6
+            jn = breakdown(graph, q, res)
+            sig = signature(res)
+            if p == PENALTIES[0]:
+                base_sig[k] = sig
+            pair_rows.append({"network": name, "pair_id": k, "origin": a, "dest": b, "bucket": bucket,
+                              "penalty": p, "cost": res.cost, "transfers": res.transfers,
+                              "ride": jn.ride, "wait": jn.wait, "walk": jn.walk, "penalty_min": jn.penalty,
+                              "distance_km": jn.distance_km, "expanded": res.expanded, "time_us": t,
+                              "route_changed_vs_p0": int(sig != base_sig[k])})
+    summary = []
+    for p in PENALTIES:
+        rs = [r for r in pair_rows if r["penalty"] == p]
+        n = len(rs)
+        summary.append({
+            "network": name, "penalty": p, "n": n,
+            "mean_cost": statistics.mean(r["cost"] for r in rs),
+            "mean_transfers": statistics.mean(r["transfers"] for r in rs),
+            "share_0_transfers": sum(r["transfers"] == 0 for r in rs) / n,
+            "share_1_transfer": sum(r["transfers"] == 1 for r in rs) / n,
+            "share_2_transfers": sum(r["transfers"] == 2 for r in rs) / n,
+            "share_3plus_transfers": sum(r["transfers"] >= 3 for r in rs) / n,
+            "mean_ride": statistics.mean(r["ride"] for r in rs),
+            "mean_wait": statistics.mean(r["wait"] for r in rs),
+            "mean_walk": statistics.mean(r["walk"] for r in rs),
+            "mean_penalty_min": statistics.mean(r["penalty_min"] for r in rs),
+            "mean_distance_km": statistics.mean(r["distance_km"] for r in rs),
+            "share_route_changed_vs_p0": sum(r["route_changed_vs_p0"] for r in rs) / n,
+            "mean_expanded": statistics.mean(r["expanded"] for r in rs),
+            "median_time_us": statistics.median(r["time_us"] for r in rs)})
+    log(f"    {name}: penalty sweep done ({len(pairs)} pairs x {len(PENALTIES)} penalties)")
+    return pair_rows, summary
+
+
+def first_flip(net, graph, a, b, eps=1e-3):
+    """Exact penalty at which the best route for a->b first changes (searching p in [0, 30]).
+
+    A route's cost is a straight line in the penalty:   cost(p) = A + p * t
+        A = minutes that do not depend on p (ride + wait + walk),  t = number of transfers.
+    The best route for each p is the LOWEST of all these lines (the "lower envelope"), so the best
+    route changes at the point where the p=0 line meets the next line on the envelope.
+
+    How we find that next line with nothing but searches:
+      1. cur = best route at p = 0;  hi = best route at p = 30 (fewer transfers, or there is no flip).
+      2. The lines cur and hi cross at  p* = (A_hi - A_cur) / (t_cur - t_hi).
+      3. Search at p* + eps. If the best route there still lies ON hi's line, hi is next on the
+         envelope and p* is exact. Otherwise a third route m is below both: let hi = m, go to 2.
+    The result is then VERIFIED with A* on both sides of p* (cost equals cur's line just before and
+    hi's line just after), so a wrong answer cannot be saved.
+    Returns None when there is no flip, else a dict.
+    """
+    def at(p):
+        r = astar(graph, make_query(net, a, b, p))
+        return r, r.cost - p * r.transfers                       # (result, A)
+
+    r0, A0 = at(0.0)
+    rhi, Ahi = at(float(PENALTIES[-1]))
+    t0, thi = r0.transfers, rhi.transfers
+    if thi >= t0:
+        return None
+    for _ in range(50):
+        ps = (Ahi - A0) / (t0 - thi)
+        rm, Am = at(ps + eps)
+        if abs(rm.cost - (Ahi + (ps + eps) * thi)) < 1e-6:        # hi is optimal just after the crossing
+            break
+        Ahi, thi = Am, rm.transfers
+    else:
+        raise AssertionError(f"first_flip did not converge for {a}->{b}")
+    before, _ = at(max(ps - eps, 0.0))
+    after, _ = at(ps + eps)
+    if ps > eps and abs(before.cost - (A0 + (ps - eps) * t0)) > 1e-6:
+        raise AssertionError(f"{a}->{b}: expected the p=0 route to still be optimal at p={ps - eps:.4f}")
+    if abs(after.cost - (Ahi + (ps + eps) * thi)) > 1e-6 or after.transfers != thi:
+        raise AssertionError(f"{a}->{b}: expected the fewer-transfer route to be optimal at p={ps + eps:.4f}")
+    return {"first_flip_penalty": ps, "transfers_before": t0, "transfers_after": thi,
+            "extra_minutes_without_transfers": Ahi - A0, "cost_p0": r0.cost, "cost_p30": rhi.cost,
+            "transfers_p30": rhi.transfers}
+
+
+def find_flips(net, graph, pairs, log):
+    """All trips whose best route changes to one with fewer transfers as the penalty rises (0..30)."""
+    flips = []
+    for a, b, d, _ in pairs:
+        f = first_flip(net, graph, a, b)
+        if f is not None:
+            flips.append({"origin": a, "dest": b, "straight_km": d, **f})
+    # most useful for demos first: flips near the default penalty, with a real time gap
+    flips.sort(key=lambda r: (abs(r["first_flip_penalty"] - 8), r["origin"], r["dest"]))
+    near = sum(1 for r in flips if 3 <= r["first_flip_penalty"] <= 15)
+    log(f"    city_80: {len(flips)} of {len(pairs)} trips have a flip in p=0..30 "
+        f"({near} between p=3 and p=15); every flip point was verified against A* on both sides")
+    return flips
+
+
+# ----------------------------------------------------------------------------
+# experiment 3: shortest-distance baseline
+# ----------------------------------------------------------------------------
+def run_baseline(name, net, graph, pairs, log):
+    dgraph = DistanceGraph(net)
+    rows = []
+    for k, (a, b, d, bucket) in enumerate(pairs):
+        q = make_query(net, a, b, DEFAULT_P)
+        opt = astar(graph, q)
+        base = search(dgraph, q, h_weight=1.0)
+        jo = breakdown(graph, q, opt)
+        jb = breakdown(graph, q, base, verify=False)          # evaluate the km-route under the TIME model
+        if abs(jb.distance_km - base.cost) > TOL:
+            raise AssertionError(f"{name} {a}->{b}: distance search cost {base.cost} != measured {jb.distance_km}")
+        if jb.total < opt.cost - TOL:
+            raise AssertionError(f"{name} {a}->{b}: baseline ({jb.total}) beats the optimum ({opt.cost})")
+        if jo.distance_km < base.cost - TOL:
+            raise AssertionError(f"{name} {a}->{b}: optimum is shorter in km than the shortest-distance route")
+        rows.append({"network": name, "pair_id": k, "origin": a, "dest": b, "bucket": bucket, "penalty": DEFAULT_P,
+                     "opt_cost": opt.cost, "base_cost": jb.total,
+                     "extra_min": jb.total - opt.cost, "extra_pct": 100 * (jb.total - opt.cost) / opt.cost,
+                     "opt_transfers": opt.transfers, "base_transfers": jb.transfers,
+                     "opt_km": jo.distance_km, "base_km": jb.distance_km, "extra_km": jo.distance_km - jb.distance_km,
+                     "opt_wait": jo.wait, "base_wait": jb.wait, "opt_ride": jo.ride, "base_ride": jb.ride,
+                     "opt_walk": jo.walk, "base_walk": jb.walk,
+                     "same_route": int(signature(opt) == signature(base))})
+    log(f"    {name}: baseline done")
+    return rows
+
+
+def summarize_baseline(rows, net_info):
+    out = []
+    for name in net_info:
+        for bucket in ["all"] + BUCKETS:
+            sel = [r for r in rows if r["network"] == name and (bucket == "all" or r["bucket"] == bucket)]
+            if not sel:
+                continue
+            n = len(sel)
+            out.append({"network": name, "bucket": bucket, "n": n,
+                        "share_same_route": sum(r["same_route"] for r in sel) / n,
+                        "mean_opt_cost": statistics.mean(r["opt_cost"] for r in sel),
+                        "mean_base_cost": statistics.mean(r["base_cost"] for r in sel),
+                        "mean_extra_min": statistics.mean(r["extra_min"] for r in sel),
+                        "median_extra_pct": statistics.median(r["extra_pct"] for r in sel),
+                        "p90_extra_pct": pctl([r["extra_pct"] for r in sel], 90),
+                        "mean_opt_transfers": statistics.mean(r["opt_transfers"] for r in sel),
+                        "mean_base_transfers": statistics.mean(r["base_transfers"] for r in sel),
+                        "mean_opt_km": statistics.mean(r["opt_km"] for r in sel),
+                        "mean_base_km": statistics.mean(r["base_km"] for r in sel),
+                        "mean_extra_km": statistics.mean(r["extra_km"] for r in sel)})
+    return out
+
+
+# ----------------------------------------------------------------------------
+# main
+# ----------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--quick", action="store_true", help="small smoke test (writes to results_quick/)")
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+    out = a.out or ("results_quick" if a.quick else "results")
+    n_pairs = {k: (25 if a.quick else v) for k, v in N_PAIRS.items()}
+    repeats = {k: (3 if a.quick else v) for k, v in REPEATS.items()}
+
+    def log(msg):
+        print(msg, flush=True)
+
+    t_start = time.time()
+    gc.disable()                                   # fewer random pauses while timing
+    nets, net_info, all_rows, pen_pairs, pen_sum, base_rows, thresholds = {}, {}, [], [], [], [], {}
+    pair_sets = {}
+    for idx, (name, path) in enumerate(NETWORKS):
+        net = Network.from_dir(path)
+        graph = TransitGraph(net)
+        nets[name] = (net, graph)
+        n_nodes, n_edges = static_graph_size(net, graph)
+        with open(os.path.join(path, "metadata.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        tight = heuristic_checks(net, 2 if a.quick else 12, seed=0)["ratios"]
+        net_info[name] = {"stops": len(net.stops), "routes": len(net.routes), "walk_links": len(net.walk_links),
+                          "graph_nodes": n_nodes, "graph_edges": n_edges, "seed": meta["seed"],
+                          "dataset_path": path, "median_heuristic_tightness": statistics.median(tight),
+                          "checksums_sha256": meta["checksums_sha256"]}
+        pairs, th = sample_pairs(net, n_pairs[name], random.Random(PAIR_SEED + idx))
+        pair_sets[name] = pairs
+        thresholds[name] = {"short_max_km": th[0], "medium_max_km": th[1]}
+        log(f"[{name}] {len(net.stops)} stops, {n_nodes} graph nodes, {n_edges} edges, {len(pairs)} pairs "
+            f"(short<={th[0]:.1f} km, medium<={th[1]:.1f} km)")
+
+    total_mismatch = 0
+    for name, _ in NETWORKS:
+        net, graph = nets[name]
+        pairs = pair_sets[name]
+        log(f"[{name}] experiment 1: A* vs Dijkstra")
+        rows, mm = run_algorithms(name, net, graph, pairs, repeats[name], log)
+        all_rows += rows
+        total_mismatch += mm
+        log(f"[{name}] experiment 2: penalty sweep")
+        pr, ps = run_penalty(name, net, graph, pairs, log)
+        pen_pairs += pr
+        pen_sum += ps
+        log(f"[{name}] experiment 3: shortest-distance baseline")
+        base_rows += run_baseline(name, net, graph, pairs, log)
+
+    log("[city_80] exhaustive flip search over all ordered stop pairs")
+    net80, graph80 = nets["city_80"]
+    ids = sorted(net80.stops)
+    flip_pairs = [(x, y, dist_km(net80.stops[x].pos, net80.stops[y].pos), "")
+                  for x in ids for y in ids if x != y] if not a.quick else pair_sets["city_80"]
+    flips = find_flips(net80, graph80, flip_pairs, log)
+    gc.enable()
+
+    by_algo, comp = summarize_algorithms(all_rows, net_info)
+    base_sum = summarize_baseline(base_rows, net_info)
+
+    qf = ["network", "pair_id", "origin", "dest", "straight_km", "bucket", "penalty", "algo", "cost", "transfers",
+          "vehicle_stops", "ride", "wait", "walk", "penalty_min", "expanded", "generated", "time_us"]
+    write_csv(f"{out}/queries.csv", all_rows, qf)
+    write_csv(f"{out}/summary_algorithms.csv", by_algo, list(by_algo[0]))
+    write_csv(f"{out}/summary_comparison.csv", comp, list(comp[0]))
+    write_csv(f"{out}/penalty_sweep_pairs.csv", pen_pairs, list(pen_pairs[0]))
+    write_csv(f"{out}/penalty_sweep_summary.csv", pen_sum, list(pen_sum[0]))
+    write_csv(f"{out}/penalty_flips.csv", flips, list(flips[0]) if flips else ["origin"])
+    write_csv(f"{out}/baseline_queries.csv", base_rows, list(base_rows[0]))
+    write_csv(f"{out}/baseline_summary.csv", base_sum, list(base_sum[0]))
+    write_csv(f"{out}/networks.csv", [{"network": k, **{kk: vv for kk, vv in v.items() if kk != "checksums_sha256"}}
+                                       for k, v in net_info.items()],
+              ["network"] + [k for k in next(iter(net_info.values())) if k != "checksums_sha256"])
+
+    meta = {
+        "SYNTHETIC": True,
+        "notice": "All results come from fictional synthetic cities (see data/*/DATASET_CARD.md).",
+        "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "mode": "quick" if a.quick else "full",
+        "python": platform.python_version(), "platform": platform.platform(),
+        "city_seed": 42, "pair_seed_base": PAIR_SEED,
+        "pairs_per_network": n_pairs, "timing_repeats": repeats, "timing_statistic": "median of repeated runs, "
+        "perf_counter, GC disabled; absolute microseconds depend on the machine, ratios are more portable",
+        "default_penalty_min": DEFAULT_P, "penalties_swept": PENALTIES, "distance_buckets_km": thresholds,
+        "expanded_definition": "states popped from the open list and expanded (goal excluded); same for both algorithms",
+        "deterministic_columns": "cost, transfers, expanded, generated, breakdowns (identical for identical seeds)",
+        "timing_columns": "time_us and anything derived from it (vary between runs and machines)",
+        "total_astar_dijkstra_cost_mismatches": total_mismatch,
+        "flip_trips_found_city_80": len(flips), "flip_trips_searched_city_80": len(flip_pairs),
+        "networks": net_info, "runtime_seconds": round(time.time() - t_start, 1)}
+    with open(f"{out}/experiment_meta.json", "w", encoding="utf-8", newline="\n") as f:
+        json.dump(meta, f, indent=2)
+        f.write("\n")
+    log(f"\nDone in {meta['runtime_seconds']} s. Results written to {out}/  (cost mismatches: {total_mismatch})")
+
+
+if __name__ == "__main__":
+    main()
+
+
+#==============================================================================
+# SOURCE FILE: build_test_cases.py
+#==============================================================================
+
+"""
+build_test_cases.py -- write the small hand-checkable test networks to data/tests/*.json
+
+Every expected cost below was derived BY HAND (the arithmetic is written out in
+each query's "derivation" field). check_tests.py then confirms them two other
+ways: an exhaustive enumeration of journeys, and the graph + Dijkstra.
+
+Cost model recap (default config: walk 4.8 km/h, detour 1.2, wait = headway/2):
+    cost = access walk + wait + ride  [+ walk + wait + penalty + ride per transfer] + egress walk
+    walking d km takes d * 1.2 * 60 / 4.8 = 15 * d minutes
+"""
+import json
+import os
+
+OUT = os.path.join("data", "tests")
+
+
+def stop(i, x, y):
+    return {"id": i, "name": i, "x": x, "y": y}
+
+
+def route(i, mode, headway, stops, ride, loop=False):
+    return {"id": i, "name": i, "mode": mode, "headway": headway, "loop": loop, "stops": stops, "ride": ride}
+
+
+def q(label, origin, dest, p, cost, transfers=None, derivation="", transfers_any=None):
+    return {"label": label, "origin": origin, "dest": dest, "transfer_penalty": p, "expected_cost": cost,
+            "expected_transfers": transfers, "expected_transfers_any": transfers_any, "derivation": derivation}
+
+
+CASES = []
+
+# ---------------------------------------------------------------------------
+CASES.append({
+    "name": "t1_penalty_flip_direct_vs_transfer",
+    "description": "Direct slow bus X vs metro Y + bus Z with a transfer at M. The preferred route flips at p = 7.",
+    "network": {
+        "stops": [stop("O", 0, 0), stop("M", 4.8, 0), stop("D", 9.3, 0)],
+        "routes": [route("X", "bus", 10, ["O", "D"], [0, 30]),
+                   route("Y", "metro", 6, ["O", "M"], [0, 8]),
+                   route("Z", "bus", 10, ["M", "D"], [0, 12])],
+        "walk_links": [],
+    },
+    "queries": [
+        q("p=0", [0, 0], [9.3, 0], 0, 28.0, 1,
+          "X = 5 + 30 = 35.  Y+Z = 3 + 8 + (5 + p) + 12 = 28 + p = 28.  Y+Z wins."),
+        q("p=5 (default)", [0, 0], [9.3, 0], 5, 33.0, 1,
+          "X = 35.  Y+Z = 28 + 5 = 33.  Y+Z wins (1 transfer)."),
+        q("p=10", [0, 0], [9.3, 0], 10, 35.0, 0,
+          "X = 35.  Y+Z = 28 + 10 = 38.  Direct X wins (0 transfers)."),
+        q("p=7 (exact tie)", [0, 0], [9.3, 0], 7, 35.0, None,
+          "X = 35.  Y+Z = 28 + 7 = 35.  Tie: cost must be 35 whichever route is returned.",
+          transfers_any=[0, 1]),
+    ],
+})
+
+# ---------------------------------------------------------------------------
+CASES.append({
+    "name": "t2_walking_beats_waiting",
+    "description": "Destination is 1.2 km away. A 30-min-headway bus is slower than just walking.",
+    "network": {
+        "stops": [stop("O", 0, 0), stop("D", 1.2, 0)],
+        "routes": [route("B", "bus", 30, ["O", "D"], [0, 4])],
+        "walk_links": [],
+    },
+    "queries": [
+        q("p=5", [0, 0], [1.2, 0], 5, 18.0, 0,
+          "Bus = 15 (wait) + 4 = 19.  Walk = 1.2 km * 1.2 detour * 60 / 4.8 = 18.0.  Walking wins; no vehicle boarded."),
+    ],
+})
+
+# ---------------------------------------------------------------------------
+CASES.append({
+    "name": "t3_one_way_direction",
+    "description": "Route P only runs A->D. Going D->A must use the slow route Q; going A->D uses P. Catches bidirectional-edge bugs.",
+    "network": {
+        "stops": [stop("A", 0, 0), stop("B", 3, 0), stop("C", 6, 0), stop("D", 9, 0), stop("E", 4.5, 4)],
+        "routes": [route("P", "metro", 10, ["A", "B", "C", "D"], [0, 5, 5, 5]),
+                   route("Q", "bus", 12, ["D", "E", "A"], [0, 20, 20])],
+        "walk_links": [],
+    },
+    "queries": [
+        q("A -> D", [0, 0], [9, 0], 5, 20.0, 0, "P: wait 5 + (5+5+5) = 20."),
+        q("D -> A", [9, 0], [0, 0], 5, 46.0, 0,
+          "P cannot be ridden backwards.  Q: wait 6 + 20 + 20 = 46.  (A bidirectional bug would wrongly give 20.)"),
+    ],
+})
+
+# ---------------------------------------------------------------------------
+CASES.append({
+    "name": "t4_no_path",
+    "description": "Two disconnected pieces far apart. The search must report 'no route' (cost null).",
+    "network": {
+        "stops": [stop("A", 0, 0), stop("B", 3, 0), stop("C", 12, 0), stop("D", 15, 0)],
+        "routes": [route("R1", "bus", 10, ["A", "B"], [0, 6]), route("R2", "bus", 10, ["C", "D"], [0, 6])],
+        "walk_links": [],
+    },
+    "queries": [
+        q("A -> D", [0, 0], [15, 0], 5, None, None, "No ride, walk link or short direct walk connects the two pieces."),
+        q("A -> B", [0, 0], [3, 0], 5, 11.0, 0, "R1: wait 5 + 6 = 11 (sanity check that the first piece works)."),
+    ],
+})
+
+# ---------------------------------------------------------------------------
+CASES.append({
+    "name": "t5_walk_transfer_flip",
+    "description": "Transfer between two DIFFERENT stops via a walk link, vs a slow direct bus. Flips between p=5 and p=10.",
+    "network": {
+        "stops": [stop("O", 0, 0), stop("M1", 5, 0), stop("M2", 5.3, 0), stop("D", 10.3, 0)],
+        "routes": [route("R1", "bus", 8, ["O", "M1"], [0, 10]),
+                   route("R2", "bus", 12, ["M2", "D"], [0, 10]),
+                   route("R3", "bus", 20, ["O", "D"], [0, 30])],
+        "walk_links": [{"a": "M1", "b": "M2", "walk_min": 4.0}],
+    },
+    "queries": [
+        q("p=5", [0, 0], [10.3, 0], 5, 39.0, 1,
+          "R1+walk+R2 = 4 (wait) + 10 + 4 (walk) + (6 (wait) + 5 (penalty)) + 10 = 39.  R3 = 10 + 30 = 40.  Transfer route wins."),
+        q("p=10", [0, 0], [10.3, 0], 10, 40.0, 0,
+          "R1+walk+R2 = 34 + 10 = 44.  R3 = 40.  Direct R3 wins."),
+    ],
+})
+
+# ---------------------------------------------------------------------------
+CASES.append({
+    "name": "t6_first_boarding_free_and_access_egress",
+    "description": "One route only. Origin/dest are POINTS near the stops. The penalty must NOT be charged for the first boarding.",
+    "network": {
+        "stops": [stop("O", 0, 0), stop("D", 5, 0)],
+        "routes": [route("R", "bus", 12, ["O", "D"], [0, 14])],
+        "walk_links": [],
+    },
+    "queries": [
+        q("p=0", [-0.4, 0], [5.3, 0], 0, 30.5, 0,
+          "Access walk 0.4 km = 6.0.  Wait 6.  Ride 14.  Egress walk 0.3 km = 4.5.  Total 30.5."),
+        q("p=5", [-0.4, 0], [5.3, 0], 5, 30.5, 0, "Same journey, same 30.5: the first boarding is not a transfer."),
+        q("p=100", [-0.4, 0], [5.3, 0], 100, 30.5, 0, "Even a huge penalty changes nothing: 0 transfers."),
+    ],
+})
+
+# ---------------------------------------------------------------------------
+CASES.append({
+    "name": "t7_loop_route_seam",
+    "description": "Loop route P->Q->R->P... Riding R->P->Q crosses the 'seam' (last stop back to first) without a transfer.",
+    "network": {
+        "stops": [stop("P", 0, 0), stop("Q", 4, 0), stop("R", 2, 3.5)],
+        "routes": [route("L", "bus", 10, ["P", "Q", "R"], [7, 7, 7], loop=True)],
+        "walk_links": [],
+    },
+    "queries": [
+        q("R -> Q (crosses the seam)", [2, 3.5], [4, 0], 5, 19.0, 0,
+          "Wait 5 + ride R->P 7 + ride P->Q 7 = 19.  No transfer: the vehicle just keeps going."),
+        q("R -> P", [2, 3.5], [0, 0], 5, 12.0, 0, "Wait 5 + ride R->P 7 = 12."),
+    ],
+})
+
+
+if __name__ == "__main__":
+    os.makedirs(OUT, exist_ok=True)
+    for c in CASES:
+        c = {**c, "config": {}}
+        with open(os.path.join(OUT, c["name"] + ".json"), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(c, f, indent=2)
+            f.write("\n")
+    print(f"wrote {len(CASES)} test networks to {OUT}/ ({sum(len(c['queries']) for c in CASES)} queries)")
+
+
+#==============================================================================
+# SOURCE FILE: check_tests.py
+#==============================================================================
+
+"""
+check_tests.py -- run every hand-derived test query through ALL solvers and compare.
+
+For each query in data/tests/*.json the following must agree on the optimal cost:
+  expected   derived by hand (build_test_cases.py has the arithmetic)
+  brute      exhaustive enumeration of whole journeys from the raw tables (oracle.py)
+  A*         astar.py, h = straight-line distance / v_max
+  Dijkstra   astar.py, h = 0
+It also checks the number of transfers, and prints expanded states + median runtime.
+
+    python check_tests.py                 # the 16 hand-built queries
+    python check_tests.py --city 300      # + 300 random city pairs: A* cost must equal Dijkstra cost
+"""
+import argparse
+import glob
+import json
+import os
+import random
+import statistics
+import sys
+
+from astar import astar, dijkstra, search, time_search
+from journey import breakdown
+from network import Network, TransitGraph
+from oracle import brute_force
+
+TOL = 1e-6
+
+
+def same(a, b):
+    if a is None or b is None:
+        return a is None and b is None
+    return abs(a - b) <= TOL
+
+
+def cost_of(res):
+    return res.cost if res.found else None
+
+
+def fmt(x):
+    return "no route" if x is None else f"{x:.2f}"
+
+
+def run_tests(test_dir, repeats):
+    total = bad = 0
+    sum_a = sum_d = 0
+    for fp in sorted(glob.glob(os.path.join(test_dir, "*.json"))):
+        with open(fp, encoding="utf-8") as f:
+            case = json.load(f)
+        net = Network.from_dict({**case["network"], "config": case.get("config", {})})
+        graph = TransitGraph(net)
+        print(f"\n{case['name']}\n  {case['description']}")
+        print(f"  {'query':<26}{'p':>4}{'expected':>10}{'brute':>9}{'A*':>9}{'Dijkstra':>10}"
+              f"{'xfers':>6}{'exp A*':>8}{'exp Dij':>8}{'us A*':>8}{'us Dij':>8}   result")
+        for qd in case["queries"]:
+            q = net.query(qd["origin"], qd["dest"], qd["transfer_penalty"])
+            exp = qd["expected_cost"]
+            brute = brute_force(net, q, max_rides=4, max_walks=2)
+            ra, ta = time_search(astar, graph, q, repeats)
+            rd, td = time_search(dijkstra, graph, q, repeats)
+
+            ok = same(exp, brute) and same(exp, cost_of(ra)) and same(exp, cost_of(rd))
+            note = ""
+            if ok and ra.found:                      # cost parts must add up, penalty = p * transfers
+                bd = breakdown(graph, q, ra)
+                if abs(bd.penalty - q.transfer_penalty * ra.transfers) > TOL:
+                    ok, note = False, " (penalty part != p * transfers)"
+            if ok and ra.found:
+                allowed = qd.get("expected_transfers_any")
+                if allowed is None and qd.get("expected_transfers") is not None:
+                    allowed = [qd["expected_transfers"]]
+                if allowed is not None and not (ra.transfers in allowed and rd.transfers in allowed):
+                    ok, note = False, f" (transfers A*={ra.transfers} Dij={rd.transfers}, allowed {allowed})"
+            total += 1
+            bad += 0 if ok else 1
+            sum_a += ra.expanded
+            sum_d += rd.expanded
+            print(f"  {qd['label']:<26}{qd['transfer_penalty']:>4g}{fmt(exp):>10}{fmt(brute):>9}"
+                  f"{fmt(cost_of(ra)):>9}{fmt(cost_of(rd)):>10}{(ra.transfers if ra.found else '-'):>6}"
+                  f"{ra.expanded:>8}{rd.expanded:>8}{ta:>8.0f}{td:>8.0f}   {'PASS' if ok else 'FAIL' + note}")
+    print(f"\n{total - bad}/{total} queries pass.  Total expanded states: A* {sum_a}, Dijkstra {sum_d}")
+    return bad
+
+
+def run_city(path, n, seed, repeats=15):
+    """Bigger correctness check: A* and Dijkstra must return the same cost on random city pairs."""
+    net = Network.from_dir(path)
+    graph = TransitGraph(net)
+    rng = random.Random(seed)
+    ids = sorted(net.stops)
+    mismatches, exp_a, exp_d, t_a, t_d = [], [], [], [], []
+    for k in range(n):
+        a, b = rng.sample(ids, 2)
+        p = (0, 5, 10, 15)[k % 4]
+        q = net.query(net.stops[a].pos, net.stops[b].pos, p)
+        ra, ta = time_search(astar, graph, q, repeats)
+        rd, td = time_search(dijkstra, graph, q, repeats)
+        if not same(cost_of(ra), cost_of(rd)):
+            mismatches.append(f"{a}->{b} p={p}: A* {fmt(cost_of(ra))} vs Dijkstra {fmt(cost_of(rd))}")
+        exp_a.append(ra.expanded)
+        exp_d.append(rd.expanded)
+        t_a.append(ta)
+        t_d.append(td)
+    print(f"\nCity check on {path}: {n} random stop pairs, penalties 0/5/10/15")
+    print(f"  cost mismatches between A* and Dijkstra: {len(mismatches)}")
+    for m in mismatches[:5]:
+        print(f"    {m}")
+    print(f"  expanded states, median: A* {statistics.median(exp_a):.0f}, Dijkstra {statistics.median(exp_d):.0f}"
+          f"  (A*/Dijkstra = {statistics.median(exp_a) / statistics.median(exp_d):.2f})")
+    print(f"  runtime us, median:      A* {statistics.median(t_a):.0f}, Dijkstra {statistics.median(t_d):.0f}")
+    return len(mismatches)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tests", default="data/tests")
+    ap.add_argument("--repeats", type=int, default=200, help="timing repeats per query")
+    ap.add_argument("--city", type=int, default=0, help="also compare on N random pairs of the city")
+    ap.add_argument("--dataset", default="data/synthetic_city")
+    ap.add_argument("--seed", type=int, default=7)
+    a = ap.parse_args()
+    bad = run_tests(a.tests, a.repeats)
+    if a.city:
+        bad += run_city(a.dataset, a.city, a.seed)
+    sys.exit(1 if bad else 0)
+
+
+#==============================================================================
+# SOURCE FILE: test_backend.py
+#==============================================================================
+
+"""
+test_backend.py -- the API must return exactly what the algorithms compute (no drift, no mock data).
+
+    python test_backend.py          (or: pytest test_backend.py)
+
+What is checked
+  1. /api/route cost, transfers and breakdown equal direct calls to astar.py + journey.py
+  2. A* and Dijkstra agree on cost through the API; the breakdown adds up to the cost
+  3. the legs join up into one continuous path from the start to the destination
+  4. the replay trace has exactly one entry per expanded state
+  5. /api/sweep agrees with /api/route at every penalty, and with the exact flip points in the CSV
+  6. /api/experiments equals the CSV files it is read from
+  7. bad requests give clear errors, not crashes
+"""
+import csv
+import json
+import os
+import random
+
+from fastapi.testclient import TestClient
+
+import server
+import service
+from astar import astar, dijkstra
+from journey import breakdown
+from network import dist_km
+
+client = TestClient(server.app)
+CITY = service.get_city()
+STOPS = sorted(CITY.net.stops)
+TOL = 1e-3          # the API rounds to 4 decimals
+
+
+def get(path, **params):
+    r = client.get(path, params=params)
+    return r
+
+
+def test_city_payload():
+    c = get("/api/city").json()
+    assert c["synthetic"] is True and "fictional" in c["notice"].lower() or "synthetic" in c["notice"].lower()
+    assert len(c["stops"]) == len(CITY.net.stops)
+    assert len(c["lines"]) == len(CITY.lines)
+    assert {l["code"] for l in c["lines"]} == set(CITY.lines)
+    assert len({l["color"] for l in c["lines"]}) == len(c["lines"]), "every line needs its own colour"
+    for l in c["lines"]:
+        assert len(l["coords"]) == len(l["stop_ids"]) + (1 if l["loop"] else 0)
+
+
+def test_route_matches_algorithms():
+    rng = random.Random(11)
+    for k in range(60):
+        a, b = rng.sample(STOPS, 2)
+        p = rng.choice([0, 2, 5, 8, 15, 30])
+        for algo, fn in (("astar", astar), ("dijkstra", dijkstra)):
+            r = get("/api/route", origin=a, dest=b, algo=algo, penalty=p).json()
+            q = CITY.net.query(CITY.net.stops[a].pos, CITY.net.stops[b].pos, p)
+            direct = fn(CITY.graph, q)
+            jn = breakdown(CITY.graph, q, direct)
+            assert r["found"] == direct.found
+            assert abs(r["cost"] - direct.cost) < TOL, (a, b, p, algo)
+            assert r["transfers"] == direct.transfers
+            assert r["stats"]["expanded"] == direct.expanded            # deterministic, identical to a direct call
+            assert r["stats"]["generated"] == direct.generated
+            bd = r["breakdown"]
+            assert abs(bd["ride"] - jn.ride) < TOL and abs(bd["wait"] - jn.wait) < TOL
+            assert abs(bd["walk"] - jn.walk) < TOL and abs(bd["penalty"] - jn.penalty) < TOL
+            assert abs(sum(bd.values()) - r["cost"]) < 4 * TOL, "breakdown must add up to the cost"
+            assert abs(bd["penalty"] - p * r["transfers"]) < TOL
+        assert r["compare"]["same_cost"] is True
+
+
+def test_legs_are_continuous():
+    rng = random.Random(5)
+    for _ in range(40):
+        a, b = rng.sample(STOPS, 2)
+        r = get("/api/route", origin=a, dest=b, penalty=rng.choice([0, 5, 15])).json()
+        legs = r["legs"]
+        assert legs, "route must have legs"
+        o, d = CITY.net.stops[a].pos, CITY.net.stops[b].pos
+        assert dist_km(legs[0]["coords"][0], o) < 1e-6 and dist_km(legs[-1]["coords"][-1], d) < 1e-6
+        for x, y in zip(legs, legs[1:]):
+            assert dist_km(x["coords"][-1], y["coords"][0]) < 1e-6, "legs must connect end to start"
+        assert sum(1 for l in legs if l["kind"] == "ride") == r["transfers"] + 1 or r["transfers"] == 0 and \
+            all(l["kind"] == "walk" for l in legs)
+
+
+def test_replay_trace_matches_expanded():
+    for algo in ("astar", "dijkstra"):
+        r = get("/api/route", origin="S037", dest="S052", algo=algo, replay=1).json()
+        assert len(r["trace"]) == r["stats"]["expanded"]
+        assert r["trace"][0] == ["O", "O"]
+    ra = get("/api/route", origin="S037", dest="S052", algo="astar", replay=1).json()
+    rd = get("/api/route", origin="S037", dest="S052", algo="dijkstra", replay=1).json()
+    assert ra["stats"]["expanded"] <= rd["stats"]["expanded"]
+
+
+def test_free_points_and_unreachable():
+    ok = get("/api/route", origin="1.0,1.0", dest="S010").json()
+    assert ok["ok"] and ok["origin"]["type"] == "point"
+    far = get("/api/route", origin="0.0,11.9", dest="11.9,0.0").json()       # corners far from any stop
+    assert far["ok"] and (far["found"] is False or far["found"] is True)
+    if not far["found"]:
+        assert "No route" in far["message"]
+
+
+def test_sweep_matches_route_and_csv_flips():
+    s = get("/api/sweep", origin="S037", dest="S052").json()
+    assert s["found"] and len(s["points"]) == 31
+    for p in s["points"][::5]:
+        r = get("/api/route", origin="S037", dest="S052", penalty=p["penalty"]).json()
+        assert abs(r["cost"] - p["cost"]) < TOL and r["transfers"] == p["transfers"]
+    with open(os.path.join(service.RESULTS_DIR, "penalty_flips.csv"), newline="") as f:
+        row = next(x for x in csv.DictReader(f) if x["origin"] == "S037" and x["dest"] == "S052")
+    flip = float(row["first_flip_penalty"])
+    below = get("/api/route", origin="S037", dest="S052", penalty=flip - 0.05).json()
+    above = get("/api/route", origin="S037", dest="S052", penalty=flip + 0.05).json()
+    assert below["transfers"] == int(row["transfers_before"]) and above["transfers"] == int(row["transfers_after"])
+
+
+def test_experiments_equal_csv():
+    e = get("/api/experiments").json()
+    with open(os.path.join(service.RESULTS_DIR, "summary_comparison.csv"), newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(e["comparison"]) == len(rows)
+    for api, raw in zip(e["comparison"], rows):
+        assert api["network"] == raw["network"] and api["bucket"] == raw["bucket"]
+        assert abs(api["median_expanded_ratio"] - float(raw["median_expanded_ratio"])) < 1e-9
+    with open(os.path.join(service.RESULTS_DIR, "experiment_meta.json")) as f:
+        meta = json.load(f)
+    assert e["meta"]["total_astar_dijkstra_cost_mismatches"] == meta["total_astar_dijkstra_cost_mismatches"] == 0
+    n_trips = sum(meta["pairs_per_network"].values())
+    assert len(e["trips"]) == n_trips and len(e["baseline_trips"]) == n_trips
+    assert e["flips_total"] == meta["flip_trips_found_city_80"]
+    assert all(t["exp_astar"] > 0 and t["exp_dijkstra"] > 0 for t in e["trips"])
+
+
+def test_demo_flips_are_real():
+    for f in get("/api/flips", limit=8).json():
+        lo = get("/api/route", origin=f["origin"], dest=f["dest"], penalty=max(f["flip_penalty"] - 0.05, 0)).json()
+        hi = get("/api/route", origin=f["origin"], dest=f["dest"], penalty=f["flip_penalty"] + 0.05).json()
+        assert lo["transfers"] == f["transfers_before"] and hi["transfers"] == f["transfers_after"]
+
+
+def test_errors_are_clear():
+    assert get("/api/route", origin="S001", dest="S001").status_code == 400
+    r = get("/api/route", origin="S999", dest="S001")
+    assert r.status_code == 400 and "Unknown stop" in r.json()["detail"]
+    assert get("/api/route", origin="S001", dest="S002", algo="bfs").status_code == 422
+    assert get("/api/route", origin="S001", dest="S002", penalty=-1).status_code == 422
+    assert get("/api/route", origin="50,50", dest="S002").status_code == 400
+    assert get("/api/health").json()["ok"] is True
+    assert get("/").status_code == 200
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failed = 0
+    for t in tests:
+        try:
+            t()
+            print(f"PASS  {t.__name__}")
+        except Exception as ex:                      # noqa: BLE001
+            failed += 1
+            print(f"FAIL  {t.__name__}: {type(ex).__name__}: {ex}")
+    print(f"\n{len(tests) - failed}/{len(tests)} backend tests pass")
+    raise SystemExit(1 if failed else 0)
